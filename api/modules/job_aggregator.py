@@ -19,16 +19,17 @@ from modules.nlp_engine import ALL_SKILLS
 # Curated verified companies with public Greenhouse / Lever career portals
 GREENHOUSE_BOARDS = [
     ("Stripe", "stripe"),
-    ("Cloudflare", "cloudflare"),
+    ("MongoDB", "mongodb"),
+    ("GitLab", "gitlab"),
+    ("Groww", "groww"),
+    ("Twilio", "twilio"),
+    ("Coinbase", "coinbase"),
+    ("Airbnb", "airbnb"),
     ("Datadog", "datadog"),
     ("Figma", "figma"),
-    ("GitLab", "gitlab"),
-    ("Coinbase", "coinbase"),
+    ("Cloudflare", "cloudflare"),
     ("Discord", "discord"),
-    ("Postman", "postman"),
-    ("BrowserStack", "browserstack"),
     ("Vercel", "vercel"),
-    ("Airbnb", "airbnb"),
     ("Airtable", "airtable"),
 ]
 
@@ -36,7 +37,6 @@ LEVER_BOARDS = [
     ("Palantir", "palantir"),
     ("Plaid", "plaid"),
     ("Netflix", "netflix"),
-    ("Spotify", "spotify"),
 ]
 
 DIRECT_ATS_DOMAINS = (
@@ -178,16 +178,18 @@ class JobAggregator:
 
         async def fetch_one(client: httpx.AsyncClient, company: str, slug: str) -> list[dict]:
             try:
-                url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs?content=true"
+                # Fetch lightweight listing (without ?content=true) so all locations load in <500ms
+                url = f"https://boards-api.greenhouse.io/v1/boards/{slug}/jobs"
                 res = await client.get(url)
                 if res.status_code != 200:
                     return []
                 data = res.json()
                 jobs_out = []
-                for j in data.get("jobs", [])[:15]:
+                for j in data.get("jobs", []):
                     loc = (j.get("location") or {}).get("name") or "Remote / Global"
                     apply_url = j.get("absolute_url") or f"https://boards.greenhouse.io/{slug}/jobs/{j.get('id')}"
-                    desc = _strip_html(j.get("content", ""))
+                    depts = ", ".join(d.get("name", "") for d in (j.get("departments") or []) if d.get("name"))
+                    desc = f"{j.get('title', '')} at {company}. Location: {loc}." + (f" Department: {depts}." if depts else "") + " Apply directly on the official company career portal."
                     updated = j.get("updated_at") or ""
                     posted = updated[:10] if updated else "Active"
                     jobs_out.append({
@@ -239,7 +241,7 @@ class JobAggregator:
                 if not isinstance(items, list):
                     return []
                 jobs_out = []
-                for j in items[:12]:
+                for j in items[:40]:
                     cats = j.get("categories") or {}
                     loc = cats.get("location") or "Remote / Global"
                     commitment = cats.get("commitment") or "Full-time"
@@ -349,7 +351,7 @@ class JobAggregator:
         }
 
         try:
-            async with httpx.AsyncClient(timeout=8.0) as client:
+            async with httpx.AsyncClient(timeout=4.5) as client:
                 res = await client.get(url, headers=headers, params=params)
                 if res.status_code != 200:
                     return []
@@ -458,16 +460,13 @@ class JobAggregator:
         elif country_name:
             jsearch_query += f" in {country_name}"
 
-        # Fetch all verified sources concurrently
+        # Fetch all verified sources concurrently (cached feeds are reused across pages)
         tasks = [
             self._fetch_jsearch(jsearch_query, country_upper, page),
+            self._fetch_greenhouse_boards(),
+            self._fetch_lever_boards(),
+            self._fetch_remotive(),
         ]
-        if page == 1:
-            tasks.extend([
-                self._fetch_greenhouse_boards(),
-                self._fetch_lever_boards(),
-                self._fetch_remotive(),
-            ])
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -488,7 +487,10 @@ class JobAggregator:
                 if not any(tok in title_desc for tok in q_tokens):
                     continue
             elif clean_role.lower() in ("software engineer", "software engineering", "developer"):
-                if not any(w in job["title"].lower() for w in ("engineer", "developer", "architect", "sre", "devops", "data", "ml", "frontend", "backend", "full stack", "fullstack", "ios", "android", "security", "platform", "software")):
+                if not re.search(
+                    r"\b(engineer|developer|architect|sre|devops|backend|frontend|full[\s-]?stack|software|ios|android|security engineer|data scientist|data engineer|machine learning|programmer)\b",
+                    job["title"].lower(),
+                ):
                     continue
 
             if country_upper != "GLOBAL":
@@ -539,13 +541,18 @@ class JobAggregator:
         # Sort: direct company career portals first, then by match score if available
         deduped.sort(key=lambda j: (0 if j["is_direct_portal"] else 1, -(j["match"] or 0)))
 
+        per_page = 30
+        start_idx = (max(page, 1) - 1) * per_page
+        paged_results = deduped[start_idx : start_idx + per_page]
+
         elapsed_ms = int((time.time() - t0) * 1000)
         return {
             "status": "OK",
-            "data": deduped,
+            "data": paged_results,
             "meta": {
-                "total": len(deduped),
-                "direct_portal_count": sum(1 for j in deduped if j["is_direct_portal"]),
+                "total": len(paged_results),
+                "total_available": len(deduped),
+                "direct_portal_count": sum(1 for j in paged_results if j["is_direct_portal"]),
                 "elapsed_ms": elapsed_ms,
                 "sources": ["Company Career Portals (Greenhouse/Lever)", "Verified Job Portals (Remotive/JSearch)"],
             },
