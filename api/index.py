@@ -1,5 +1,10 @@
 import os
 import sys
+import json
+import time
+import asyncio
+import urllib.parse
+from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -7,130 +12,87 @@ load_dotenv()
 # Ensure the 'api' directory is in the path for module discovery
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Header
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse, Response
 from pydantic import BaseModel
 import uvicorn
-import razorpay
 import httpx
-import sqlite3
 
-# Absolute imports for Vercel stability
+# Core modules
 try:
-    from modules.parser import ResumeParser
+    from modules.parser import ResumeParser, build_docx_bytes
     from modules.nlp_engine import NLPEngine
     from modules.matcher import JobMatcher
     from modules.scorer import ATSScorer
     from modules.suggestions import SuggestionsEngine
+    from modules.database import Database, hash_password, verify_password, utc_now_iso
+    from modules.job_aggregator import JobAggregator
+    from modules.mailer import send_application_confirmation, send_password_reset_email
+    from modules.email_tracker import sync_user_applications
+    from modules.resume_alterer import ResumeAlterer
 except Exception as _e:
     err_msg = str(_e)
     print(f"IMPORT ERROR: {err_msg}")
-    class Dummy: 
-        def __getattr__(self, name): 
-            raise Exception(f"Backend failed to initialize. Error: {err_msg}")
-    ResumeParser = NLPEngine = JobMatcher = ATSScorer = SuggestionsEngine = Dummy
+    raise
 
-# Initialize Database
-DATABASE_URL = os.environ.get("DATABASE_URL")
 
-class Database:
-    def __init__(self):
-        self.is_postgres = DATABASE_URL is not None and DATABASE_URL.startswith("postgres")
-        if self.is_postgres:
-            # Postgres SSL handling for safe cloud environments
-            self.conn_str = DATABASE_URL
-            if "sslmode" not in self.conn_str:
-                if "?" in self.conn_str:
-                    self.conn_str += "&sslmode=require"
-                else:
-                    self.conn_str += "?sslmode=require"
-        else:
-            if os.environ.get("VERCEL"):
-                self.db_file = "/tmp/users.db"
-            else:
-                self.db_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "users.db")
-
-    def get_connection(self):
-        if self.is_postgres:
-            import psycopg2
-            return psycopg2.connect(self.conn_str)
-        else:
-            return sqlite3.connect(self.db_file)
-
-    def execute(self, query: str, params=()):
-        conn = self.get_connection()
-        cursor = conn.cursor()
-        if self.is_postgres:
-            query = query.replace("?", "%s")
-        cursor.execute(query, params)
-        conn.commit()
-        conn.close()
-
-    def fetchone(self, query: str, params=()):
-        conn = self.get_connection()
-        cursor = conn.cursor()
-        if self.is_postgres:
-            query = query.replace("?", "%s")
-        cursor.execute(query, params)
-        row = cursor.fetchone()
-        conn.close()
-        return row
-
+# Initialize Database & Engines once
 db = Database()
+db.init_schema()
 
-def init_db():
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS users (
-            username TEXT PRIMARY KEY,
-            email TEXT UNIQUE,
-            password TEXT,
-            credits INTEGER DEFAULT 400,
-            active_plan TEXT DEFAULT 'free'
-        )
-    """)
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS email_credentials (
-            username TEXT PRIMARY KEY,
-            email_address TEXT,
-            app_password TEXT,
-            imap_server TEXT DEFAULT 'imap.gmail.com'
-        )
-    """)
-    db.execute("""
-        CREATE TABLE IF NOT EXISTS oauth_tokens (
-            username TEXT PRIMARY KEY,
-            access_token TEXT,
-            refresh_token TEXT,
-            expires_at INTEGER
-        )
-    """)
-    # Seed default user if not exists
-    user = db.fetchone("SELECT 1 FROM users WHERE username = ?", ("nikshith",))
-    if not user:
-        db.execute(
-            "INSERT INTO users (username, email, password, credits, active_plan) VALUES (?, ?, ?, ?, ?)",
-            ("nikshith", "nikshith@example.com", "1234567890", 400, "free")
-        )
+parser = ResumeParser()
+nlp = NLPEngine()
+matcher = JobMatcher()
+scorer = ATSScorer()
+suggester = SuggestionsEngine()
+job_aggregator = JobAggregator()
+resume_alterer = ResumeAlterer()
 
-init_db()
 
-class SignupRequest(BaseModel):
-    username: str
-    email: str
-    password: str
+async def _run_global_background_sync() -> dict:
+    """Sync active applications for every user with Gmail OAuth or IMAP credentials."""
+    oauth_users = {r[0] for r in db.fetchall("SELECT username FROM oauth_tokens")}
+    imap_users = {r[0] for r in db.fetchall("SELECT username FROM email_credentials")}
+    connected_users = sorted(oauth_users | imap_users)
+    total_updates = 0
+    synced_users = 0
+    for uname in connected_users:
+        apps = db.list_applications(uname)
+        if not any(a.get("status") in ("Applied", "Interviewing") for a in apps):
+            continue
+        try:
+            res = await sync_user_applications(db, uname)
+            synced_users += 1
+            total_updates += len(res.get("updates") or [])
+        except Exception:
+            pass
+    return {"connected_users": len(connected_users), "synced_users": synced_users, "updates": total_updates}
 
-class LoginRequest(BaseModel):
-    username_or_email: str
-    password: str
 
-class UpdateUserRequest(BaseModel):
-    username: str
-    credits: int
-    active_plan: str
+async def _background_sync_loop():
+    while True:
+        await asyncio.sleep(120)
+        try:
+            await _run_global_background_sync()
+        except Exception:
+            pass
 
-app = FastAPI(title="Talent Scope AI API")
 
-# Enable CORS
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    bg_task = None
+    if not os.environ.get("VERCEL") and not os.environ.get("DISABLE_BG_SYNC"):
+        bg_task = asyncio.create_task(_background_sync_loop())
+    try:
+        yield
+    finally:
+        if bg_task:
+            bg_task.cancel()
+
+
+app = FastAPI(title="Talent Scope AI API", lifespan=lifespan)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -138,203 +100,479 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Initialize engines once
-parser = ResumeParser()
-nlp = NLPEngine()
-matcher = JobMatcher()
-scorer = ATSScorer()
-class Dummy:
-    def __getattr__(self, name):
-        raise Exception("Backend initialization failed.")
-try:
-    suggester = SuggestionsEngine()
-except Exception:
-    suggester = Dummy()
+
+# ---------------------------------------------------------------------------
+# Request Models
+# ---------------------------------------------------------------------------
+
+class SignupRequest(BaseModel):
+    username: str
+    email: str
+    password: str
+    full_name: str = ""
+
+
+class LoginRequest(BaseModel):
+    username_or_email: str
+    password: str
+
+
+class UpdateProfileRequest(BaseModel):
+    username: str
+    full_name: str = ""
+    email: str = ""
+    phone: str = ""
+    location: str = ""
+    target_role: str = ""
+    bio: str = ""
+
+
+class UpdateUserRequest(BaseModel):
+    username: str
+    credits: int = 400
+    active_plan: str = "free"
+
+
+class SyncLegacyRequest(BaseModel):
+    username: str
+    resumes: list[dict] = []
+    applications: list[dict] = []
+    last_analysis: dict | None = None
+    last_job_description: str = ""
+    last_resume_filename: str = ""
+
+
+class OptimizeBulletsRequest(BaseModel):
+    bullets: list[str]
+    job_description: str = ""
+    full_text: str = ""
+    use_ai: bool = True
+
+
+class ExportDocxRequest(BaseModel):
+    title: str = "Tailored Resume"
+    bullets: list[str]
+    summary: str = ""
+
+
+class ChangePasswordRequest(BaseModel):
+    username: str
+    current_password: str = ""
+    new_password: str
+
+
+class ForgotPasswordRequest(BaseModel):
+    username_or_email: str
+
+
+class ResetPasswordRequest(BaseModel):
+    username_or_email: str
+    code: str
+    new_password: str
+
+
+class SaveAlteredResumeRequest(BaseModel):
+    username: str
+    draft_id: str | None = None
+    title: str
+    bullets: list[str]
+    full_text: str
+    target_jd: str = ""
+
+
+class ApplyJobRequest(BaseModel):
+    username: str
+    job_id: str
+    title: str
+    company: str
+    location: str = ""
+    salary: str = "Not disclosed"
+    job_type: str = "Full-time"
+    apply_link: str = ""
+    source_portal: str = "Verified Portal"
+    logo: str = ""
+    candidate_name: str = ""
+    candidate_email: str = ""
+    resume_filename: str = ""
+    cover_note: str = ""
+    send_email: bool = True
+
+
+class EmailConnectRequest(BaseModel):
+    username: str
+    email_address: str
+    app_password: str
+    imap_server: str = "imap.gmail.com"
+
+
+class EmailSyncRequest(BaseModel):
+    username: str
+    tracked_companies: list[str] = []
+
+
+# ---------------------------------------------------------------------------
+# Auth & User Data Persistence Endpoints
+# ---------------------------------------------------------------------------
 
 @app.post("/api/auth/signup")
 async def auth_signup(req: SignupRequest):
     username = req.username.strip()
     email = req.email.strip().lower()
-    
-    # Check duplicate username/email
+    if not username or not email or not req.password:
+        raise HTTPException(status_code=400, detail="Username, email, and password are required.")
+    if len(req.password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+
     existing_user = db.fetchone("SELECT 1 FROM users WHERE LOWER(username) = ?", (username.lower(),))
     existing_email = db.fetchone("SELECT 1 FROM users WHERE LOWER(email) = ?", (email,))
-    
     if existing_user or existing_email:
         raise HTTPException(status_code=400, detail="Username or email already exists.")
-        
+
+    now = utc_now_iso()
     db.execute(
-        "INSERT INTO users (username, email, password, credits, active_plan) VALUES (?, ?, ?, ?, ?)",
-        (username, email, req.password, 400, "free")
+        """INSERT INTO users (username, email, password, credits, active_plan, full_name, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+        (username, email, hash_password(req.password), 400, "free", req.full_name.strip() or username, now, now),
     )
-    return {"status": "success", "username": username, "email": email}
+    token = db.create_session(username)
+    bundle = db.get_user_bundle(username)
+    return {
+        "status": "success",
+        "token": token,
+        "username": username,
+        "email": email,
+        "bundle": bundle,
+    }
+
 
 @app.post("/api/auth/login")
 async def auth_login(req: LoginRequest):
-    username_or_email = req.username_or_email.strip().lower()
+    identifier = req.username_or_email.strip().lower()
+    if not identifier or not req.password:
+        raise HTTPException(status_code=400, detail="Please enter both username/email and password.")
+
     user = db.fetchone(
-        "SELECT username, email, password, credits, active_plan FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?",
-        (username_or_email, username_or_email)
+        "SELECT username, email, password, active_plan FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?",
+        (identifier, identifier),
     )
-    
     if not user:
-        raise HTTPException(status_code=404, detail="User does not exist.")
-    
-    db_username, db_email, db_password, db_credits, db_active_plan = user
-    if req.password != db_password:
-        raise HTTPException(status_code=400, detail="Incorrect password.")
-        
+        raise HTTPException(status_code=404, detail="No account found with that username or email.")
+
+    db_username, db_email, db_password, db_active_plan = user
+    if not db_password:
+        raise HTTPException(
+            status_code=400,
+            detail="This account uses Google Sign-In. Please click 'Sign in with Google'.",
+        )
+
+    is_valid, needs_rehash = verify_password(req.password, db_password)
+    if not is_valid:
+        raise HTTPException(status_code=401, detail="Incorrect password.")
+
+    # Transparently upgrade legacy plaintext passwords in DB to PBKDF2-HMAC-SHA256
+    if needs_rehash:
+        db.execute(
+            "UPDATE users SET password = ?, updated_at = ? WHERE username = ?",
+            (hash_password(req.password), utc_now_iso(), db_username),
+        )
+
+    token = db.create_session(db_username)
+    bundle = db.get_user_bundle(db_username)
     return {
         "status": "success",
+        "token": token,
         "username": db_username,
         "email": db_email,
-        "credits": db_credits,
-        "active_plan": db_active_plan
+        "active_plan": db_active_plan,
+        "bundle": bundle,
     }
+
+
+@app.post("/api/auth/logout")
+async def auth_logout(authorization: str | None = Header(default=None)):
+    if authorization and authorization.startswith("Bearer "):
+        db.delete_session(authorization[7:].strip())
+    return {"status": "success"}
+
+
+@app.get("/api/auth/user")
+async def auth_user(username: str = "", authorization: str | None = Header(default=None)):
+    resolved_user = ""
+    if authorization and authorization.startswith("Bearer "):
+        resolved_user = db.get_session_username(authorization[7:].strip()) or ""
+    if not resolved_user and username:
+        resolved_user = username.strip()
+
+    if not resolved_user:
+        raise HTTPException(status_code=401, detail="Not authenticated.")
+
+    bundle = db.get_user_bundle(resolved_user)
+    if not bundle:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    profile = bundle["profile"]
+    return {
+        **profile,
+        "bundle": bundle,
+    }
+
+
+@app.post("/api/auth/profile")
+async def update_profile(req: UpdateProfileRequest):
+    user = db.fetchone("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (req.username.strip(),))
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    uname = user[0]
+
+    email = req.email.strip().lower()
+    if email:
+        dup = db.fetchone(
+            "SELECT username FROM users WHERE LOWER(email) = ? AND LOWER(username) != LOWER(?)",
+            (email, uname),
+        )
+        if dup:
+            raise HTTPException(status_code=400, detail="That email is already linked to another account.")
+
+    db.execute(
+        """UPDATE users
+           SET full_name = ?, email = CASE WHEN ? != '' THEN ? ELSE email END,
+               phone = ?, location = ?, target_role = ?, bio = ?, updated_at = ?
+           WHERE username = ?""",
+        (
+            req.full_name.strip(),
+            email,
+            email,
+            req.phone.strip(),
+            req.location.strip(),
+            req.target_role.strip(),
+            req.bio.strip(),
+            utc_now_iso(),
+            uname,
+        ),
+    )
+    return {"status": "success", "profile": db.get_user_profile(uname)}
+
 
 @app.post("/api/auth/update")
 async def auth_update(req: UpdateUserRequest):
     db.execute(
-        "UPDATE users SET credits = ?, active_plan = ? WHERE username = ?",
-        (req.credits, req.active_plan, req.username)
+        "UPDATE users SET active_plan = ?, updated_at = ? WHERE username = ?",
+        (req.active_plan, utc_now_iso(), req.username),
     )
     return {"status": "success"}
 
-@app.get("/api/auth/user")
-async def auth_user(username: str):
-    user = db.fetchone(
-        "SELECT username, email, credits, active_plan FROM users WHERE username = ?",
-        (username,)
-    )
-    
+
+@app.post("/api/user/sync-legacy")
+async def sync_legacy_data(req: SyncLegacyRequest):
+    """Migrate any existing localStorage data into the database on sign-in."""
+    user = db.fetchone("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (req.username.strip(),))
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
-        
-    db_username, db_email, db_credits, db_active_plan = user
-    return {
-        "username": db_username,
-        "email": db_email,
-        "credits": db_credits,
-        "active_plan": db_active_plan
-    }
+    uname = user[0]
+
+    for r in req.resumes:
+        name = (r.get("name") or r.get("filename") or "").strip()
+        if name:
+            db.save_resume(uname, filename=name, file_type=r.get("type", "Uploaded"), is_primary=False)
+
+    for a in req.applications:
+        if a.get("title") and a.get("company"):
+            db.upsert_application(uname, a)
+
+    if req.last_analysis and isinstance(req.last_analysis, dict) and not db.list_analyses(uname, limit=1):
+        fname = req.last_resume_filename or req.last_analysis.get("resume_meta", {}).get("filename", "resume.pdf")
+        db.save_analysis(uname, fname, req.last_job_description, req.last_analysis)
+
+    return {"status": "success", "bundle": db.get_user_bundle(uname)}
+
 
 @app.get("/api/health")
 @app.get("/health")
 async def health():
-    return {"status": "healthy", "version": "1.2.0"}
+    return {"status": "healthy", "version": "2.0.0"}
 
-class OrderRequest(BaseModel):
-    amount: int
-    currency: str = "INR"
 
-@app.post("/api/create-order")
-async def create_order(request: OrderRequest):
-    key_id = os.environ.get("RAZORPAY_KEY_ID", "rzp_test_Sqi4HlmtjalojS")
-    key_secret = os.environ.get("RAZORPAY_KEY_SECRET", "YOUR_TEST_KEY_SECRET_HERE")
-    
-    if not key_secret or key_secret == "YOUR_TEST_KEY_SECRET_HERE":
-        # Fallback to test mode sandbox order to keep user experience seamless
-        import uuid
-        return {"order_id": f"order_mock_{uuid.uuid4().hex[:12]}", "is_mock": True}
-        
-    client = razorpay.Client(auth=(key_id, key_secret))
-    data = {
-        "amount": request.amount,
-        "currency": request.currency,
-        "receipt": "receipt_1"
-    }
-    
-    try:
-        order = client.order.create(data=data)
-        return {"order_id": order["id"], "is_mock": False}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Razorpay Error: {str(e)}")
+# ---------------------------------------------------------------------------
+# Fast Multi-Portal Job Hunt
+# ---------------------------------------------------------------------------
 
 @app.get("/api/jobs")
-async def get_jobs(query: str = "developer", page: int = 1):
-    api_key = os.environ.get("RAPIDAPI_KEY", "a2d890f645msh65618c24be3cc31p1764cejsn076bb0815ce6")
-    if api_key == "YOUR_RAPIDAPI_KEY":
-        raise HTTPException(status_code=500, detail="RapidAPI Key not configured in backend!")
-        
-    url = "https://jsearch.p.rapidapi.com/search"
-    querystring = {"query": query, "page": str(page), "num_pages": "3"}
-    headers = {
-        "x-rapidapi-key": api_key,
-        "x-rapidapi-host": "jsearch.p.rapidapi.com"
+async def get_jobs(
+    query: str = "software engineer",
+    country: str = "IN",
+    location: str = "",
+    job_type: str = "ALL",
+    portal_filter: str = "ALL",
+    page: int = 1,
+    username: str = "",
+):
+    user_skills: list[str] = []
+    if username:
+        resumes = db.list_resumes(username)
+        for res in resumes:
+            parsed = res.get("parsed") or {}
+            skills = parsed.get("skills") or parsed.get("technical_skills") or []
+            if skills:
+                user_skills = skills
+                break
+        if not user_skills:
+            analyses = db.list_analyses(username, limit=1)
+            if analyses:
+                user_skills = analyses[0].get("result", {}).get("profile", {}).get("skills", [])
+
+    try:
+        return await job_aggregator.search_jobs(
+            query=query,
+            country=country,
+            location=location,
+            job_type=job_type,
+            portal_filter=portal_filter,
+            page=page,
+            user_skills=user_skills,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch jobs: {str(e)}")
+
+
+# ---------------------------------------------------------------------------
+# Real Job Application & Dual Confirmation Email
+# ---------------------------------------------------------------------------
+
+@app.post("/api/applications/apply")
+async def submit_application(req: ApplyJobRequest):
+    profile = db.get_user_profile(req.username)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    uname = profile["username"]
+    target_email = (req.candidate_email or profile.get("email") or "").strip()
+    candidate_name = (req.candidate_name or profile.get("full_name") or uname).strip()
+
+    app_record = db.upsert_application(
+        uname,
+        {
+            "job_id": req.job_id,
+            "title": req.title,
+            "company": req.company,
+            "location": req.location,
+            "salary": req.salary,
+            "job_type": req.job_type,
+            "apply_link": req.apply_link,
+            "source_portal": req.source_portal,
+            "logo": req.logo,
+            "status": "Applied",
+            "status_reason": f"Applied via {req.source_portal}. Monitoring inbox for {req.company} confirmation.",
+            "notes": req.cover_note,
+        },
+    )
+
+    # Check inbox immediately in case the company sent an instant auto-acknowledge
+    try:
+        sync_res = await sync_user_applications(db, uname)
+        if sync_res.get("applications"):
+            updated_match = next((a for a in sync_res["applications"] if a["id"] == app_record["id"]), None)
+            if updated_match:
+                app_record = updated_match
+    except Exception:
+        pass
+
+    email_result = {"sent": False, "method": "skipped", "needs_gmail_reauth": False, "message": "Email sending skipped."}
+    if req.send_email:
+        email_result = await send_application_confirmation(
+            db=db,
+            username=uname,
+            to_email=target_email,
+            candidate_name=candidate_name,
+            app_record=app_record,
+            resume_filename=req.resume_filename,
+            cover_note=req.cover_note,
+        )
+        db.upsert_application(
+            uname,
+            {
+                **app_record,
+                "email_confirmation_sent": 1 if email_result.get("sent") else 0,
+                "email_confirmation_detail": email_result.get("message", ""),
+            },
+        )
+        db.add_application_event(
+            application_id=app_record["id"],
+            username=uname,
+            stage=app_record["status"],
+            title="Confirmation Email Sent" if email_result.get("sent") else "Confirmation Email Pending Setup",
+            detail=email_result.get("message", ""),
+            source="mailer",
+        )
+        app_record = db.get_application(uname, app_record["id"])
+
+    return {
+        "status": "success",
+        "application": app_record,
+        "email": email_result,
     }
-    
-    async with httpx.AsyncClient(timeout=30.0) as client:
-        try:
-            response = await client.get(url, headers=headers, params=querystring)
-            response.raise_for_status()
-            return response.json()
-        except httpx.HTTPStatusError as e:
-            raise HTTPException(status_code=e.response.status_code, detail=f"JSearch API Error: {e.response.text}")
-        except Exception as e:
-            err_msg = str(e) if str(e) else repr(e)
-            raise HTTPException(status_code=500, detail=f"Failed to fetch jobs: {err_msg}")
+
+
+@app.get("/api/applications")
+async def list_user_applications(username: str):
+    profile = db.get_user_profile(username)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return {"status": "success", "applications": db.list_applications(profile["username"])}
+
+
+@app.delete("/api/applications/{application_id}")
+async def remove_application(application_id: str, username: str):
+    profile = db.get_user_profile(username)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found.")
+    db.delete_application(profile["username"], application_id)
+    return {"status": "success"}
+
+
+# ---------------------------------------------------------------------------
+# Resume Upload, Parsing & Analysis Persistence
+# ---------------------------------------------------------------------------
 
 @app.post("/api/analyze")
 @app.post("/analyze")
 async def analyze_resume(
     file: UploadFile = File(...),
-    job_description: str = Form(...)
+    job_description: str = Form(...),
+    username: str = Form(default=""),
 ):
     try:
-        # 1. Parse PDF
         contents = await file.read()
-        resume_data = parser.parse_pdf(contents)
-        
+        resume_data = parser.parse_file(contents, file.filename or "resume.pdf")
+
         if not resume_data["text"].strip():
-            raise HTTPException(status_code=400, detail="Could not extract text from PDF.")
+            raise HTTPException(status_code=400, detail="Could not extract text from resume file (supports PDF, DOCX, TXT).")
 
-        # 2. NLP Enrichment
         analysis = nlp.analyze(resume_data["text"], resume_data["sections"])
+        match_results = matcher.match(resume_data["text"], job_description, analysis["skills"])
+        scores = scorer.score(resume_data, analysis, match_results)
+        suggestions = suggester.generate(resume_data, analysis, match_results, scores, job_description)
 
-        # 3. Job Matching
-        match_results = matcher.match(
-            resume_data["text"], 
-            job_description,
-            analysis["skills"]
-        )
-
-        # 4. ATS Scoring
-        scores = scorer.score(
-            resume_data, 
-            analysis, 
-            match_results
-        )
-
-        # 5. Generate Suggestions
-        suggestions = suggester.generate(
-            resume_data,
-            analysis,
-            match_results,
-            scores,
-            job_description
-        )
-
-        return {
+        payload = {
             "resume_meta": {
                 "filename": file.filename,
                 "page_count": resume_data.get("page_count", 1),
                 "has_tables": resume_data.get("has_tables", False),
                 "has_images": resume_data.get("has_images", False),
-                "word_count": resume_data.get("word_count", 0)
+                "word_count": resume_data.get("word_count", 0),
             },
             "ats": {
                 "overall_score": scores["overall_score"],
                 "grade": scores["grade"],
                 "dimensions": scores["dimensions"],
                 "formatting_issues": scores["formatting_issues"],
-                "section_feedback": scores["section_feedback"]
+                "section_feedback": scores["section_feedback"],
             },
             "matching": {
                 "match_score": match_results["match_score"],
                 "matching_keywords": match_results["matching_keywords"],
                 "missing_keywords": match_results["missing_keywords"],
                 "job_skills": match_results["job_skills"],
-                "resume_skills": match_results["resume_skills"]
+                "resume_skills": match_results["resume_skills"],
             },
             "profile": {
                 "skills": analysis["skills"],
@@ -343,133 +581,207 @@ async def analyze_resume(
                 "weak_bullet_count": len(analysis["weak_bullets"]),
                 "technical_skills": analysis["technical_skills"],
                 "soft_skills": analysis["soft_skills"],
-                "action_verb_score": analysis["action_verb_score"]
+                "action_verb_score": analysis["action_verb_score"],
             },
-            "suggestions": suggestions
+            "suggestions": suggestions,
         }
+
+        if username.strip():
+            profile = db.get_user_profile(username.strip())
+            if profile:
+                uname = profile["username"]
+                db.save_resume(
+                    username=uname,
+                    filename=file.filename or "resume.pdf",
+                    file_type="Analyzed PDF",
+                    raw_text=resume_data["text"],
+                    parsed={
+                        "skills": analysis["skills"],
+                        "technical_skills": analysis["technical_skills"],
+                        "bullets": analysis["bullet_points"],
+                        "sections": resume_data["sections"],
+                    },
+                    is_primary=True,
+                )
+                db.save_analysis(uname, file.filename or "resume.pdf", job_description, payload)
+
+        return payload
+    except HTTPException:
+        raise
     except Exception as e:
         import traceback
-        error_details = traceback.format_exc()
-        print(error_details)
-        raise HTTPException(
-            status_code=500, 
-            detail=f"Analysis Error: {str(e)}"
-        )
+        print(traceback.format_exc())
+        raise HTTPException(status_code=500, detail=f"Analysis Error: {str(e)}")
 
-class OptimizeBulletsRequest(BaseModel):
-    bullets: list[str]
+
+@app.get("/api/resumes")
+async def get_user_resumes(username: str):
+    profile = db.get_user_profile(username)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return {"status": "success", "resumes": db.list_resumes(profile["username"])}
+
+
+@app.post("/api/resumes/upload")
+async def upload_resume_to_library(
+    file: UploadFile = File(...),
+    username: str = Form(...),
+):
+    profile = db.get_user_profile(username)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found.")
+    contents = await file.read()
+    raw_text = ""
+    parsed_meta: dict = {}
+    try:
+        resume_data = parser.parse_file(contents, file.filename or "resume.pdf")
+        raw_text = resume_data.get("text", "")
+        if raw_text.strip():
+            analysis = nlp.analyze(raw_text, resume_data["sections"])
+            parsed_meta = {
+                "skills": analysis["skills"],
+                "technical_skills": analysis["technical_skills"],
+                "bullets": analysis["bullet_points"],
+                "sections": resume_data["sections"],
+            }
+    except Exception:
+        pass
+
+    saved = db.save_resume(
+        username=profile["username"],
+        filename=file.filename or "resume.pdf",
+        file_type="Uploaded",
+        raw_text=raw_text,
+        parsed=parsed_meta,
+        is_primary=True,
+    )
+    return {"status": "success", "resume": saved}
+
+
+@app.delete("/api/resumes/{resume_id}")
+async def delete_user_resume(resume_id: str, username: str):
+    profile = db.get_user_profile(username)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found.")
+    db.delete_resume(profile["username"], resume_id)
+    return {"status": "success"}
+
+
+# ---------------------------------------------------------------------------
+# Alter Resume Endpoints (Intelligent Bullet & JD Tailoring + Saved Drafts)
+# ---------------------------------------------------------------------------
 
 @app.post("/api/optimize-bullets")
 async def optimize_bullets(request: OptimizeBulletsRequest):
-    optimized = []
-    weak_verbs = {"worked", "helped", "assisted", "did", "made", "got", "had", "used", "tried", "went", "handled", "dealt", "involved", "responsible", "participated", "contributed"}
-    
-    verb_mappings = {
-        "worked": ["Implemented", "Architected", "Spearheaded"],
-        "helped": ["Collaborated on", "Facilitated", "Partnered in"],
-        "assisted": ["Coordinated", "Supported", "Managed"],
-        "did": ["Executed", "Engineered", "Launched"],
-        "made": ["Designed", "Created", "Formulated"],
-        "got": ["Acquired", "Obtained", "Secured"],
-        "had": ["Possessed", "Maintained", "Directed"],
-        "used": ["Leveraged", "Utilized", "Deployed"],
-        "handled": ["Orchestrated", "Steered", "Managed"],
-        "responsible": ["Led", "Spearheaded", "Directed"],
-        "participated": ["Collaborated on", "Engaged in", "Partnered in"],
-        "contributed": ["Enhanced", "Bolstered", "Optimized"]
-    }
-    
-    for bullet in request.bullets:
-        bullet = bullet.strip()
-        if not bullet:
-            continue
-            
-        words = bullet.split()
-        first_word = words[0].lower().rstrip(",") if words else ""
-        
-        is_weak = first_word in weak_verbs
-        has_metrics = any(char.isdigit() for char in bullet)
-        
-        status = "strong"
-        reason = "Excellent bullet point! Uses a strong action verb and includes key metrics."
-        suggestions = []
-        
-        if is_weak or not has_metrics:
-            status = "weak"
-            reasons = []
-            if is_weak:
-                reasons.append(f"Uses a weak starting verb '{first_word}'")
-            if not has_metrics:
-                reasons.append("Lacks quantifiable metrics/numbers (e.g. %, $, or size of impact)")
-            reason = " and ".join(reasons) + "."
-            
-            mapped_verbs = verb_mappings.get(first_word, ["Engineered", "Optimized", "Delivered"])
-            rest_of_bullet = " ".join(words[1:]) if len(words) > 1 else "critical features"
-            
-            # Suggestion 1: Strong verb + Metric
-            suggestions.append(f"{mapped_verbs[0]} {rest_of_bullet}, resulting in a 25% efficiency improvement.")
-            # Suggestion 2: Advanced architectural/business focus
-            suggestions.append(f"{mapped_verbs[1]} {rest_of_bullet} across cross-functional teams, serving over 5,000 users.")
-            
-        optimized.append({
-            "original": bullet,
-            "status": status,
-            "reason": reason,
-            "suggestions": suggestions
-        })
-        
-    return {"optimized": optimized}
+    return await resume_alterer.analyze_and_alter_async(
+        bullets=request.bullets,
+        job_description=request.job_description,
+        full_text=request.full_text,
+        use_ai=request.use_ai,
+    )
 
-class EmailConnectRequest(BaseModel):
-    username: str
-    email_address: str
-    app_password: str
-    imap_server: str = "imap.gmail.com"
+
+@app.post("/api/alter-resume/export-docx")
+async def export_altered_docx(req: ExportDocxRequest):
+    docx_bytes = build_docx_bytes(title=req.title, bullets=req.bullets, summary=req.summary)
+    safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in (req.title or "tailored_resume")).strip("_") or "tailored_resume"
+    return Response(
+        content=docx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        headers={"Content-Disposition": f'attachment; filename="{safe_name}.docx"'},
+    )
+
+
+@app.post("/api/alter-resume/extract")
+async def extract_bullets_from_upload(file: UploadFile = File(...)):
+    contents = await file.read()
+    resume_data = parser.parse_file(contents, file.filename or "resume.pdf")
+    text = resume_data.get("text", "")
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="Could not extract text from uploaded file (PDF/DOCX/TXT).")
+    analysis = nlp.analyze(text, resume_data.get("sections", {}))
+    bullets = analysis.get("bullet_points", [])
+    if not bullets:
+        # Fallback to non-empty lines with >= 5 words
+        bullets = [ln.strip() for ln in text.splitlines() if len(ln.strip().split()) >= 5][:15]
+    return {
+        "status": "success",
+        "filename": file.filename,
+        "bullets": bullets,
+        "full_text": text,
+        "skills": analysis.get("skills", []),
+    }
+
+
+@app.get("/api/altered-resumes")
+async def get_altered_resumes(username: str):
+    profile = db.get_user_profile(username)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found.")
+    return {"status": "success", "drafts": db.list_altered_resumes(profile["username"])}
+
+
+@app.post("/api/altered-resumes")
+async def save_altered_resume(req: SaveAlteredResumeRequest):
+    profile = db.get_user_profile(req.username)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found.")
+    draft = db.save_altered_resume(
+        username=profile["username"],
+        title=req.title.strip() or "Tailored Resume",
+        bullets=req.bullets,
+        full_text=req.full_text,
+        target_jd=req.target_jd,
+        draft_id=req.draft_id,
+    )
+    return {"status": "success", "draft": draft}
+
+
+@app.delete("/api/altered-resumes/{draft_id}")
+async def delete_altered_resume(draft_id: str, username: str):
+    profile = db.get_user_profile(username)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found.")
+    db.delete_altered_resume(profile["username"], draft_id)
+    return {"status": "success"}
+
+
+# ---------------------------------------------------------------------------
+# Google OAuth & Real-Time Email Tracking
+# ---------------------------------------------------------------------------
 
 @app.post("/api/email/connect")
 async def email_connect(req: EmailConnectRequest):
     import imaplib
     try:
-        # Test IMAP connection
         mail = imaplib.IMAP4_SSL(req.imap_server)
         mail.login(req.email_address, req.app_password)
         mail.logout()
-        
-        # Connection successful, save credentials
+
         db.execute(
             "INSERT INTO email_credentials (username, email_address, app_password, imap_server) VALUES (?, ?, ?, ?) "
             "ON CONFLICT(username) DO UPDATE SET email_address=excluded.email_address, app_password=excluded.app_password, imap_server=excluded.imap_server",
-            (req.username, req.email_address, req.app_password, req.imap_server)
+            (req.username, req.email_address, req.app_password, req.imap_server),
         )
-        return {"status": "success", "message": "Email connected successfully."}
+        return {"status": "success", "message": "Email connected successfully for real-time tracking & confirmations."}
     except imaplib.IMAP4.error as e:
         raise HTTPException(status_code=401, detail=f"Authentication failed. Please check your App Password. Error: {str(e)}")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"IMAP connection failed. Error: {str(e)}")
 
-class EmailSyncRequest(BaseModel):
-    username: str
-    tracked_companies: list[str]  # e.g. ["Google", "Microsoft", "Stripe"]
-
-from fastapi.responses import RedirectResponse
-import urllib.parse
-import time
-from fastapi import Request
 
 @app.get("/api/auth/google/login")
-async def google_login(request: Request):
+async def google_login(request: Request, next: str = "/dashboard"):
     client_id = os.environ.get("GOOGLE_CLIENT_ID")
     if not client_id:
         raise HTTPException(status_code=500, detail="Google OAuth not configured on server")
-        
+
     redirect_uri = "http://localhost:8000/api/auth/google/callback"
     if os.environ.get("VERCEL"):
-        # For production, use x-forwarded-host if available to get the true domain
         host = request.headers.get("x-forwarded-host", request.headers.get("host", ""))
         redirect_uri = "https://" + host + "/api/auth/google/callback"
-        
-    scope = "openid email profile https://www.googleapis.com/auth/gmail.readonly"
-    
+
+    scope = "openid email profile https://www.googleapis.com/auth/gmail.readonly https://www.googleapis.com/auth/gmail.send"
     url = "https://accounts.google.com/o/oauth2/v2/auth"
     params = {
         "client_id": client_id.strip(),
@@ -477,13 +789,14 @@ async def google_login(request: Request):
         "response_type": "code",
         "scope": scope,
         "access_type": "offline",
-        "prompt": "consent"
+        "prompt": "consent",
+        "state": next,
     }
-    query_string = urllib.parse.urlencode(params)
-    return RedirectResponse(f"{url}?{query_string}")
+    return RedirectResponse(f"{url}?{urllib.parse.urlencode(params)}")
+
 
 @app.get("/api/auth/google/callback")
-async def google_callback(request: Request, code: str = None, error: str = None):
+async def google_callback(request: Request, code: str = None, error: str = None, state: str = "/dashboard"):
     try:
         if os.environ.get("VERCEL"):
             frontend_host = request.headers.get("x-forwarded-host", request.headers.get("host", ""))
@@ -493,70 +806,80 @@ async def google_callback(request: Request, code: str = None, error: str = None)
 
         if error:
             return RedirectResponse(f"{frontend_url}/login?error={urllib.parse.quote(error)}")
-            
+
         client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
         client_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
-        
+
         redirect_uri = "http://localhost:8000/api/auth/google/callback"
         if os.environ.get("VERCEL"):
             host = request.headers.get("x-forwarded-host", request.headers.get("host", ""))
             redirect_uri = "https://" + host + "/api/auth/google/callback"
-            
-        token_url = "https://oauth2.googleapis.com/token"
-        data = {
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "code": code,
-            "grant_type": "authorization_code",
-            "redirect_uri": redirect_uri
-        }
-        
+
         async with httpx.AsyncClient() as client:
-            token_res = await client.post(token_url, data=data)
+            token_res = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "code": code,
+                    "grant_type": "authorization_code",
+                    "redirect_uri": redirect_uri,
+                },
+            )
             if token_res.status_code != 200:
-                err_msg = token_res.text
-                return RedirectResponse(f"{frontend_url}/login?error={urllib.parse.quote('Failed to obtain token from Google: ' + err_msg)}")
-                
+                return RedirectResponse(
+                    f"{frontend_url}/login?error={urllib.parse.quote('Failed to obtain token from Google: ' + token_res.text)}"
+                )
+
             token_data = token_res.json()
             access_token = token_data.get("access_token")
             refresh_token = token_data.get("refresh_token")
             expires_in = token_data.get("expires_in", 3600)
-            expires_at = int(time.time()) + expires_in
-            
-            # Get user profile
-            user_info_res = await client.get("https://www.googleapis.com/oauth2/v2/userinfo", headers={"Authorization": f"Bearer {access_token}"})
+            expires_at = int(time.time()) + int(expires_in)
+
+            user_info_res = await client.get(
+                "https://www.googleapis.com/oauth2/v2/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
             if user_info_res.status_code != 200:
                 return RedirectResponse(f"{frontend_url}/login?error={urllib.parse.quote('Failed to fetch user info from Google')}")
-                
+
             user_info = user_info_res.json()
             email = user_info.get("email", "").lower()
-            username = email.split('@')[0] if email else "google_user"
-            
-            # Check if user exists
-            existing_user = db.fetchone("SELECT username FROM users WHERE email = ?", (email,))
+            full_name = user_info.get("name", "")
+            base_username = email.split("@")[0] if email else "google_user"
+
+            existing_user = db.fetchone("SELECT username FROM users WHERE LOWER(email) = ?", (email,))
             if existing_user:
                 username = existing_user[0]
             else:
-                test_username = username
+                test_username = base_username
                 counter = 1
-                while db.fetchone("SELECT 1 FROM users WHERE username = ?", (test_username,)):
-                    test_username = f"{username}{counter}"
+                while db.fetchone("SELECT 1 FROM users WHERE LOWER(username) = LOWER(?)", (test_username,)):
+                    test_username = f"{base_username}{counter}"
                     counter += 1
                 username = test_username
+                now = utc_now_iso()
                 db.execute(
-                    "INSERT INTO users (username, email, password, credits, active_plan) VALUES (?, ?, ?, ?, ?)",
-                    (username, email, "", 400, "free")
+                    """INSERT INTO users (username, email, password, credits, active_plan, full_name, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (username, email, "", 400, "free", full_name or username, now, now),
                 )
-                
-            # Store OAuth tokens
+
             db.execute(
                 "INSERT INTO oauth_tokens (username, access_token, refresh_token, expires_at) VALUES (?, ?, ?, ?) "
                 "ON CONFLICT(username) DO UPDATE SET access_token=excluded.access_token, "
                 "refresh_token=COALESCE(excluded.refresh_token, oauth_tokens.refresh_token), expires_at=excluded.expires_at",
-                (username, access_token, refresh_token, expires_at)
+                (username, access_token, refresh_token, expires_at),
             )
-            
-            return RedirectResponse(f"{frontend_url}/login?googleAuth=true&username={urllib.parse.quote(username)}&email={urllib.parse.quote(email)}")
+
+            session_token = db.create_session(username)
+            next_path = state if state and state.startswith("/") else "/dashboard"
+            return RedirectResponse(
+                f"{frontend_url}/login?googleAuth=true&username={urllib.parse.quote(username)}"
+                f"&email={urllib.parse.quote(email)}&token={urllib.parse.quote(session_token)}"
+                f"&next={urllib.parse.quote(next_path)}"
+            )
     except Exception as e:
         import traceback
         return {"error": "Internal Server Error", "details": str(e), "trace": traceback.format_exc()}
@@ -564,153 +887,98 @@ async def google_callback(request: Request, code: str = None, error: str = None)
 
 @app.post("/api/email/sync")
 async def email_sync(req: EmailSyncRequest):
-    import datetime
-    
-    # 1. First, check if they connected via Google OAuth
-    oauth = db.fetchone("SELECT access_token, refresh_token, expires_at FROM oauth_tokens WHERE username = ?", (req.username,))
-    
-    if oauth:
-        access_token, refresh_token, expires_at = oauth
-        
-        # Refresh token if expired
-        if int(time.time()) > expires_at - 300 and refresh_token:
-            client_id = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
-            client_secret = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
-            async with httpx.AsyncClient() as client:
-                refresh_res = await client.post("https://oauth2.googleapis.com/token", data={
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "refresh_token": refresh_token,
-                    "grant_type": "refresh_token"
-                })
-                if refresh_res.status_code == 200:
-                    r_data = refresh_res.json()
-                    access_token = r_data.get("access_token")
-                    expires_at = int(time.time()) + r_data.get("expires_in", 3600)
-                    db.execute("UPDATE oauth_tokens SET access_token = ?, expires_at = ? WHERE username = ?", (access_token, expires_at, req.username))
-        
-        updates = []
-        async with httpx.AsyncClient() as client:
-            headers = {"Authorization": f"Bearer {access_token}"}
-            # Search Gmail for last 14 days
-            date_limit = (datetime.date.today() - datetime.timedelta(days=14)).strftime("%Y/%m/%d")
-            query = f"after:{date_limit}"
-            
-            res = await client.get("https://gmail.googleapis.com/gmail/v1/users/me/messages", params={"q": query, "maxResults": 20}, headers=headers)
-            if res.status_code == 200:
-                messages = res.json().get("messages", [])
-                for m in messages:
-                    msg_res = await client.get(f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{m['id']}", params={"format": "metadata", "metadataHeaders": ["Subject", "From"]}, headers=headers)
-                    if msg_res.status_code == 200:
-                        msg_data = msg_res.json()
-                        snippet = msg_data.get("snippet", "").lower()
-                        headers = msg_data.get("payload", {}).get("headers", [])
-                        subject = next((h["value"] for h in headers if h["name"] == "Subject"), "").lower()
-                        from_header = next((h["value"] for h in headers if h["name"] == "From"), "").lower()
-                        
-                        text_to_search = f"{subject} {snippet} {from_header}"
-                        
-                        for company in req.tracked_companies:
-                            if company.lower() in text_to_search:
-                                new_status = None
-                                if any(word in text_to_search for word in ["offer", "congratulations", "welcome to"]):
-                                    new_status = "Offered"
-                                elif any(word in text_to_search for word in ["interview", "schedule", "next steps", "availability", "chat"]):
-                                    new_status = "Interviewing"
-                                elif any(word in text_to_search for word in ["unfortunately", "not moving forward", "other candidates", "regret", "decided to proceed"]):
-                                    new_status = "Rejected"
-                                    
-                                if new_status:
-                                    existing = next((u for u in updates if u["company"] == company), None)
-                                    if not existing:
-                                        updates.append({"company": company, "new_status": new_status})
-                                    else:
-                                        existing["new_status"] = new_status
-                return {"status": "success", "updates": updates, "method": "gmail_api"}
-            else:
-                # If Gmail API fails, it might mean the token is fully invalid, we should throw error
-                raise HTTPException(status_code=401, detail="Google authentication expired. Please reconnect your account.")
-    
-    # 2. Fallback to IMAP if they connected via App Passwords previously
-    creds = db.fetchone("SELECT email_address, app_password, imap_server FROM email_credentials WHERE username = ?", (req.username,))
-    if creds:
-        import imaplib
-        import email
-        from email.header import decode_header
-        
-        email_address, app_password, imap_server = creds
-        updates = []
-        try:
-            mail = imaplib.IMAP4_SSL(imap_server)
-            mail.login(email_address, app_password)
-            mail.select("inbox")
-            
-            # Search for emails in the last 14 days
-            date_limit = (datetime.date.today() - datetime.timedelta(days=14)).strftime("%d-%b-%Y")
-            status, messages = mail.search(None, f'(SINCE "{date_limit}")')
-            
-            if status == "OK" and messages[0]:
-                email_ids = messages[0].split()
-                # To avoid parsing too many emails, limit to last 20
-                email_ids = email_ids[-20:]
-                
-                for eid in email_ids:
-                    res, msg_data = mail.fetch(eid, "(RFC822)")
-                    for response_part in msg_data:
-                        if isinstance(response_part, tuple):
-                            msg = email.message_from_bytes(response_part[1])
-                            
-                            subject, encoding = decode_header(msg["Subject"])[0]
-                            if isinstance(subject, bytes):
-                                subject = subject.decode(encoding if encoding else "utf-8", errors="ignore")
-                                
-                            from_header = msg.get("From", "")
-                            
-                            # Get body text
-                            body = ""
-                            if msg.is_multipart():
-                                for part in msg.walk():
-                                    if part.get_content_type() == "text/plain":
-                                        body_bytes = part.get_payload(decode=True)
-                                        if body_bytes:
-                                            body = body_bytes.decode(errors="ignore")
-                                            break
-                            else:
-                                body_bytes = msg.get_payload(decode=True)
-                                if body_bytes:
-                                    body = body_bytes.decode(errors="ignore")
-                                    
-                            text_to_search = (subject + " " + body).lower()
-                            
-                            # Check against tracked companies
-                            for company in req.tracked_companies:
-                                if company.lower() in text_to_search or company.lower() in from_header.lower():
-                                    # Simple NLP parsing logic for status
-                                    new_status = None
-                                    if any(word in text_to_search for word in ["offer", "congratulations", "welcome to"]):
-                                        new_status = "Offered"
-                                    elif any(word in text_to_search for word in ["interview", "schedule", "next steps", "availability", "chat"]):
-                                        new_status = "Interviewing"
-                                    elif any(word in text_to_search for word in ["unfortunately", "not moving forward", "other candidates", "regret", "decided to proceed"]):
-                                        new_status = "Rejected"
-                                        
-                                    if new_status:
-                                        # We keep the highest update found for a company
-                                        existing = next((u for u in updates if u["company"] == company), None)
-                                        if not existing:
-                                            updates.append({"company": company, "new_status": new_status})
-                                        else:
-                                            # Only upgrade status in priority sequence if needed, but for simplicity, we just keep the latest we parse.
-                                            existing["new_status"] = new_status
-                                    
-            mail.close()
-            mail.logout()
-            return {"status": "success", "updates": updates, "method": "imap"}
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Error syncing via IMAP: {str(e)}")
+    profile = db.get_user_profile(req.username)
+    if not profile:
+        raise HTTPException(status_code=404, detail="User not found.")
 
-    # If neither method exists
-    raise HTTPException(status_code=404, detail="Email not connected. Please Sign in with Google or connect via App Password.")
+    res = await sync_user_applications(db, profile["username"])
+    if res["status"] == "not_connected":
+        raise HTTPException(status_code=404, detail=res["message"])
+    if res["status"] == "auth_expired":
+        raise HTTPException(status_code=401, detail=res["message"])
+    if res["status"] == "error":
+        raise HTTPException(status_code=500, detail=res["message"])
+    return res
+
+
+@app.api_route("/api/cron/sync-applications", methods=["GET", "POST"])
+async def cron_sync_applications(authorization: str | None = Header(default=None)):
+    """Background webhook / Vercel Cron endpoint to sync applications for all connected users."""
+    cron_secret = os.environ.get("CRON_SECRET", "").strip()
+    if cron_secret and authorization != f"Bearer {cron_secret}":
+        raise HTTPException(status_code=401, detail="Unauthorized cron trigger.")
+    summary = await _run_global_background_sync()
+    return {"status": "success", **summary}
+
+
+@app.post("/api/auth/change-password")
+async def change_password(req: ChangePasswordRequest):
+    if len(req.new_password) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters.")
+    row = db.fetchone(
+        "SELECT username, password FROM users WHERE LOWER(username) = LOWER(?)",
+        (req.username.strip(),),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found.")
+    uname, existing_pw = row
+    if existing_pw:
+        if not req.current_password:
+            raise HTTPException(status_code=400, detail="Current password is required.")
+        is_valid, _ = verify_password(req.current_password, existing_pw)
+        if not is_valid:
+            raise HTTPException(status_code=401, detail="Current password is incorrect.")
+    db.execute(
+        "UPDATE users SET password = ?, updated_at = ? WHERE username = ?",
+        (hash_password(req.new_password), utc_now_iso(), uname),
+    )
+    return {
+        "status": "success",
+        "message": "Password updated successfully." if existing_pw else "Local password set! You can now sign in with username/email + password as well.",
+    }
+
+
+@app.post("/api/auth/forgot-password")
+async def forgot_password(req: ForgotPasswordRequest):
+    identifier = req.username_or_email.strip().lower()
+    if not identifier:
+        raise HTTPException(status_code=400, detail="Please enter your username or email.")
+    row = db.fetchone(
+        "SELECT username, email FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?",
+        (identifier, identifier),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="No account found with that username or email.")
+    uname, email = row
+    code = db.create_password_reset(uname)
+    mail_res = await send_password_reset_email(db, uname, email, code)
+    if not mail_res.get("sent"):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Cannot email reset code automatically ({mail_res.get('message')}). Configure SMTP credentials or use Google Sign-In.",
+        )
+    return {
+        "status": "success",
+        "message": f"Verification code sent to {email}. Check your inbox (expires in 15 minutes).",
+    }
+
+
+@app.post("/api/auth/reset-password")
+async def reset_password(req: ResetPasswordRequest):
+    if len(req.new_password) < 6:
+        raise HTTPException(status_code=400, detail="New password must be at least 6 characters.")
+    identifier = req.username_or_email.strip().lower()
+    row = db.fetchone(
+        "SELECT username FROM users WHERE LOWER(username) = ? OR LOWER(email) = ?",
+        (identifier, identifier),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Account not found.")
+    uname = row[0]
+    ok = db.verify_password_reset(uname, req.code, req.new_password)
+    if not ok:
+        raise HTTPException(status_code=400, detail="Invalid or expired verification code.")
+    return {"status": "success", "message": "Password reset successful. You can now sign in."}
 
 
 if __name__ == "__main__":

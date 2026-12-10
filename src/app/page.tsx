@@ -9,10 +9,10 @@ import {
 import Link from "next/link";
 
 const stats = [
-  { value: "400+", label: "Initial Credits Free" },
+  { value: "Free Beta", label: "Unlimited Testing Access" },
   { value: "85%", label: "Average ATS Boost" },
-  { value: "10k+", label: "Resumes Optimized" },
-  { value: "15x", label: "Faster Job Fit Checks" }
+  { value: "Direct", label: "Company Career Portals" },
+  { value: "Real-Time", label: "Inbox Status Tracking" }
 ];
 
 const features = [
@@ -30,9 +30,9 @@ const features = [
   },
   {
     title: "🔍 Job Explorer CRM",
-    desc: "Browse real-time global developer roles matched to your skills, and track jobs in a Kanban board.",
+    desc: "Browse genuine roles from official company career portals & verified boards with real email confirmations.",
     icon: <Target className="w-6 h-6 text-primary" />,
-    badge: "JSearch API"
+    badge: "Verified Portals"
   },
   {
     title: "📊 Trajectory Analytics",
@@ -41,10 +41,10 @@ const features = [
     badge: "Recharts Enabled"
   },
   {
-    title: "💳 Sandbox Wallet",
-    desc: "Top up credits using our client-side sandbox payment overlay integrated with Razorpay SDK.",
+    title: "📬 Real-Time Tracker",
+    desc: "Automatically monitors your inbox to update application stages from Applied to Interviewing or Offered.",
     icon: <Layers className="w-6 h-6 text-primary" />,
-    badge: "Secured"
+    badge: "Auto Sync"
   },
   {
     title: "🛡️ Formatting Guard",
@@ -60,8 +60,8 @@ const faqs = [
     a: "The score is a weighted combination of Keyword Relevance (30%), Section Completeness (25%), Formatting Checks (15%), Action Verb Density (10%), Quantification Metrics (10%), and Text Length (10%)."
   },
   {
-    q: "Is the Razorpay payment integration real?",
-    a: "No, the payment system runs strictly in Razorpay Sandbox (Test Mode). It uses standard key triggers, so you can test mock checkout tiers without entering real payment info."
+    q: "Are there any credit limits right now?",
+    a: "No! TalentScope AI is currently in open testing beta — all scans, resume alterations, job portal searches, and email tracking features are unlimited."
   },
   {
     q: "How do I optimize individual bullet points?",
@@ -388,52 +388,22 @@ export default function LandingPage() {
       {/* Pricing Preview Section */}
       <section id="pricing" className="relative z-10 py-24 container max-w-5xl px-6 mx-auto">
         <div className="text-center space-y-4 mb-16">
-          <h2 className="text-3xl font-bold tracking-tight text-foreground">Subscription Tiers</h2>
+          <h2 className="text-3xl font-bold tracking-tight text-foreground">Testing Beta Access</h2>
           <p className="text-sm text-muted-foreground max-w-xl mx-auto">
-            Choose a wallet tier to purchase developer credits instantly. Integrated with Razorpay test checkout sandbox.
+            Credits and billing are disabled during our testing phase. Create an account to use every TalentScope feature without limits.
           </p>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-          {/* Free Card */}
-          <div className="bg-white border border-border p-8 rounded-[2rem] flex flex-col justify-between hover:shadow-[0_4px_25px_rgba(0,0,0,0.015)] transition-all">
-            <div className="space-y-4">
-              <div className="inline-block px-2.5 py-1 bg-primary/10 text-primary text-[9px] font-bold rounded-full w-max">STARTER PLAN</div>
-              <h3 className="text-lg font-bold text-foreground">Free Plan</h3>
-              <p className="text-3xl font-extrabold text-foreground">₹0</p>
-              <p className="text-muted-foreground text-xs leading-relaxed">Allocate 400 credits upon creation. Deducts 50 credits per detailed resume scanning execution.</p>
-            </div>
-            <Link href="/signup" className="mt-8 py-3 w-full bg-black hover:opacity-90 text-white text-center font-bold text-xs rounded-xl transition-all">
-              Claim Free Allocation
-            </Link>
-          </div>
-
-          {/* Standard Card */}
-          <div className="bg-white border border-border p-8 rounded-[2rem] flex flex-col justify-between hover:shadow-[0_4px_25px_rgba(0,0,0,0.015)] transition-all">
-            <div className="space-y-4">
-              <div className="inline-block px-2.5 py-1 bg-primary/10 text-primary text-[9px] font-bold rounded-full w-max">FLEXIBLE</div>
-              <h3 className="text-lg font-bold text-foreground">Standard Plan</h3>
-              <p className="text-3xl font-extrabold text-foreground">₹500</p>
-              <p className="text-muted-foreground text-xs leading-relaxed">Top up with 450 N Credits instantly to scan up to 9 complex resumes or job descriptions.</p>
-            </div>
-            <Link href="/signup" className="mt-8 py-3 w-full bg-black hover:opacity-90 text-white text-center font-bold text-xs rounded-xl transition-all">
-              Get Started Now
-            </Link>
-          </div>
-
-          {/* Pro Card */}
-          <div className="bg-white border-2 border-black p-8 rounded-[2rem] flex flex-col justify-between shadow-lg relative overflow-hidden">
-            <div className="absolute top-4 right-4 bg-black text-white text-[8px] font-extrabold px-2 py-0.5 rounded-full">POPULAR</div>
-            <div className="space-y-4">
-              <div className="inline-block px-2.5 py-1 bg-primary/10 text-primary text-[9px] font-bold rounded-full w-max">POWER USER</div>
-              <h3 className="text-lg font-bold text-foreground">Pro Plan</h3>
-              <p className="text-3xl font-extrabold text-foreground">₹1000</p>
-              <p className="text-muted-foreground text-xs leading-relaxed">Top up with 900 N Credits immediately. Full priority dashboard roadmap access.</p>
-            </div>
-            <Link href="/signup" className="mt-8 py-3 w-full bg-black hover:opacity-90 text-white text-center font-bold text-xs rounded-xl transition-all">
-              Claim Premium Upgrade
-            </Link>
-          </div>
+        <div className="max-w-lg mx-auto bg-white border-2 border-black p-8 rounded-[2rem] flex flex-col justify-between shadow-lg relative overflow-hidden text-center space-y-5">
+          <div className="inline-block px-3 py-1 bg-primary/10 text-primary text-[10px] font-bold rounded-full mx-auto">OPEN BETA</div>
+          <h3 className="text-2xl font-bold text-foreground">Unlimited Testing Tier</h3>
+          <p className="text-4xl font-extrabold text-foreground">₹0</p>
+          <p className="text-muted-foreground text-xs leading-relaxed">
+            Unlimited ATS resume scans, AI bullet &amp; JD tailoring, direct company portal job search, email application confirmations, and real-time inbox tracking.
+          </p>
+          <Link href="/signup" className="py-3.5 w-full bg-black hover:opacity-90 text-white text-center font-bold text-xs rounded-xl transition-all">
+            Start Free Beta Access
+          </Link>
         </div>
       </section>
 
@@ -490,7 +460,7 @@ export default function LandingPage() {
           <div className="space-y-4 max-w-xl mx-auto">
             <h2 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-foreground">Ready to beat the parser?</h2>
             <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
-              Create an account now to claim your initial allocation of 400 credits. Scan your draft resume, optimize experience points, and track your funnel progress.
+              Create an account now for unlimited beta access. Scan your resume, tailor experience bullets, apply via verified portals, and track responses in real time.
             </p>
           </div>
 

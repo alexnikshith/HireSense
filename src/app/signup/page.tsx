@@ -1,16 +1,18 @@
 "use client";
 
 import { motion } from "framer-motion";
-import { Sparkles, ArrowRight, AlertCircle, Eye, EyeOff } from "lucide-react";
+import { Sparkles, ArrowRight, AlertCircle, Eye, EyeOff, Loader2 } from "lucide-react";
 import Link from "next/link";
 import { useState, useEffect, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import { getApiBaseUrl, hydrateUserSession, syncLegacyLocalStorage } from "@/lib/api";
 
 function SignupContent() {
   const [username, setUsername] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -20,35 +22,41 @@ function SignupContent() {
     if (errParam) {
       setError(errParam);
     }
-    
-    // We also handle Google Auth redirect here just in case they landed on /signup?googleAuth=true
+
     const isGoogleAuth = searchParams.get("googleAuth");
     if (isGoogleAuth === "true") {
       const u = searchParams.get("username");
       const e = searchParams.get("email");
+      const token = searchParams.get("token") || "";
       if (u) {
         localStorage.setItem("auth_username", u);
         localStorage.setItem("user_name", u);
         localStorage.setItem("user_email", e || u);
-        localStorage.setItem("user_credits", "400");
-        localStorage.setItem("active_plan", "free");
-        window.dispatchEvent(new Event("credits_updated"));
+        localStorage.setItem("google_connected", "true");
+        if (token) localStorage.setItem("auth_token", token);
         router.push("/dashboard");
       }
     }
   }, [searchParams, router]);
 
-  const handleSignup = async (e: React.MouseEvent) => {
+  const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
-    
+
     if (!username.trim() || !email.trim() || !password.trim()) {
       setError("Please fill in all fields.");
       return;
     }
 
+    if (password.length < 6) {
+      setError("Password must be at least 6 characters.");
+      return;
+    }
+
+    setLoading(true);
+    setError("");
+
     try {
-      const baseUrl = "";
-      const res = await fetch(`${baseUrl}/api/auth/signup`, {
+      const res = await fetch(`/api/auth/signup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -61,30 +69,31 @@ function SignupContent() {
       const data = await res.json();
       if (!res.ok) {
         setError(data.detail || "Username or email already exists.");
+        setLoading(false);
         return;
       }
 
-      // Save to local storage for dummy auth with cleaned values
-      localStorage.setItem("auth_username", username.trim());
-      localStorage.setItem("auth_password", password);
-      localStorage.setItem("auth_email", email.trim());
-      localStorage.setItem("user_name", username.trim());
-      localStorage.setItem("user_email", email.trim());
-      localStorage.setItem("active_plan", "free");
-      localStorage.setItem("user_credits", "400");
-      
-      // Sync layout component
-      window.dispatchEvent(new Event("credits_updated"));
+      if (data.bundle) {
+        hydrateUserSession(data.bundle, data.token);
+      } else {
+        localStorage.setItem("auth_token", data.token || "");
+        localStorage.setItem("auth_username", username.trim());
+        localStorage.setItem("auth_email", email.trim());
+        localStorage.setItem("user_name", username.trim());
+        localStorage.setItem("user_email", email.trim());
+      }
 
+      await syncLegacyLocalStorage(username.trim());
       router.push("/dashboard");
     } catch (err: any) {
       setError(`Cannot reach backend server. Error details: ${err.message || String(err)}`);
+    } finally {
+      setLoading(false);
     }
   };
 
   const handleGoogleSignup = () => {
-    const baseUrl = process.env.NODE_ENV === "development" ? "http://localhost:8000" : "";
-    window.location.href = `${baseUrl}/api/auth/google/login`;
+    window.location.href = `${getApiBaseUrl()}/api/auth/google/login?next=${encodeURIComponent("/dashboard")}`;
   };
 
   return (
@@ -94,11 +103,12 @@ function SignupContent() {
         <div className="text-center space-y-4">
           <div className="w-12 h-12 bg-primary rounded-2xl flex items-center justify-center mx-auto shadow-md"><Sparkles className="text-primary-foreground" /></div>
           <h1 className="text-4xl font-bold text-foreground">Create Account</h1>
+          <p className="text-xs text-muted-foreground">Testing Beta &bull; Unlimited access enabled for all features.</p>
         </div>
-        <div className="glass-card p-8 rounded-[2.5rem] space-y-5 bg-white border border-border shadow-sm">
-          
-          <button 
-            onClick={handleGoogleSignup} 
+        <form onSubmit={handleSignup} className="glass-card p-8 rounded-[2.5rem] space-y-5 bg-white border border-border shadow-sm">
+          <button
+            type="button"
+            onClick={handleGoogleSignup}
             className="w-full py-3 bg-white border border-border text-foreground rounded-2xl font-bold text-sm flex items-center justify-center gap-3 shadow-sm hover:bg-muted/50 transition-all"
           >
             <svg viewBox="0 0 24 24" className="w-5 h-5">
@@ -110,7 +120,7 @@ function SignupContent() {
             </svg>
             Sign up with Google
           </button>
-          
+
           <div className="relative">
             <div className="absolute inset-0 flex items-center">
               <span className="w-full border-t border-border" />
@@ -123,35 +133,35 @@ function SignupContent() {
           <div className="space-y-4">
             <div className="space-y-2">
               <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">Username</label>
-              <input 
-                type="text" 
-                value={username} 
-                onChange={(e) => setUsername(e.target.value)} 
-                placeholder="johndoe" 
-                className="w-full bg-transparent border border-border rounded-2xl py-3 px-4 text-sm text-foreground focus:outline-none focus:border-primary transition-all" 
+              <input
+                type="text"
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                placeholder="johndoe"
+                className="w-full bg-transparent border border-border rounded-2xl py-3 px-4 text-sm text-foreground focus:outline-none focus:border-primary transition-all"
               />
             </div>
             <div className="space-y-2">
               <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">Email</label>
-              <input 
-                type="email" 
-                value={email} 
-                onChange={(e) => setEmail(e.target.value)} 
-                placeholder="john@example.com" 
-                className="w-full bg-transparent border border-border rounded-2xl py-3 px-4 text-sm text-foreground focus:outline-none focus:border-primary transition-all" 
+              <input
+                type="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="john@example.com"
+                className="w-full bg-transparent border border-border rounded-2xl py-3 px-4 text-sm text-foreground focus:outline-none focus:border-primary transition-all"
               />
             </div>
             <div className="space-y-2">
               <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">Password</label>
               <div className="relative">
-                <input 
-                  type={showPassword ? "text" : "password"} 
+                <input
+                  type={showPassword ? "text" : "password"}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••" 
-                  className="w-full bg-transparent border border-border rounded-2xl py-3 pl-4 pr-12 text-sm text-foreground focus:outline-none focus:border-primary transition-all" 
+                  placeholder="••••••••"
+                  className="w-full bg-transparent border border-border rounded-2xl py-3 pl-4 pr-12 text-sm text-foreground focus:outline-none focus:border-primary transition-all"
                 />
-                <button 
+                <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
                   className="absolute right-4 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-primary transition-colors focus:outline-none"
@@ -161,17 +171,21 @@ function SignupContent() {
               </div>
             </div>
           </div>
-          
+
           {error && (
             <div className="p-3 bg-red-50 text-red-500 rounded-xl text-xs flex items-center gap-2 border border-red-100">
-              <AlertCircle size={14} /> {error}
+              <AlertCircle size={14} className="shrink-0" /> <span>{error}</span>
             </div>
           )}
 
-          <button onClick={handleSignup} className="w-full py-4 bg-primary text-primary-foreground rounded-2xl font-bold text-sm flex items-center justify-center gap-2 shadow-md hover:opacity-90 transition-all">
-            Create Account <ArrowRight size={16} />
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full py-4 bg-primary text-primary-foreground rounded-2xl font-bold text-sm flex items-center justify-center gap-2 shadow-md hover:opacity-90 transition-all disabled:opacity-50"
+          >
+            {loading ? <Loader2 size={16} className="animate-spin" /> : <>Create Account <ArrowRight size={16} /></>}
           </button>
-        </div>
+        </form>
         <p className="text-center text-sm text-muted-foreground">Already have an account? <Link href="/login" className="text-primary font-bold hover:underline">Log In</Link></p>
       </motion.div>
     </div>

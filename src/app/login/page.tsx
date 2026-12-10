@@ -1,17 +1,25 @@
 "use client";
 
-import { motion } from "framer-motion";
-import { Sparkles, ArrowRight, AlertCircle, Eye, EyeOff } from "lucide-react";
+import { motion, AnimatePresence } from "framer-motion";
+import { Sparkles, ArrowRight, AlertCircle, Eye, EyeOff, Loader2, KeyRound, CheckCircle2, X } from "lucide-react";
 import Link from "next/link";
 import { useState, useEffect, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import { getApiBaseUrl, hydrateUserSession, syncLegacyLocalStorage } from "@/lib/api";
 
-// Extract to a separate component to wrap in Suspense for Next.js build
 function LoginContent() {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [showForgot, setShowForgot] = useState(false);
+  const [resetStep, setResetStep] = useState<"request" | "confirm">("request");
+  const [resetIdentifier, setResetIdentifier] = useState("");
+  const [resetCode, setResetCode] = useState("");
+  const [resetNewPw, setResetNewPw] = useState("");
+  const [resetLoading, setResetLoading] = useState(false);
+  const [resetMsg, setResetMsg] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const router = useRouter();
   const searchParams = useSearchParams();
 
@@ -20,39 +28,57 @@ function LoginContent() {
     if (errParam) {
       setError(errParam);
     }
-    
+
     const isGoogleAuth = searchParams.get("googleAuth");
     if (isGoogleAuth === "true") {
       const u = searchParams.get("username");
       const e = searchParams.get("email");
+      const token = searchParams.get("token") || "";
+      const nextPath = searchParams.get("next") || "/dashboard";
       if (u) {
         localStorage.setItem("auth_username", u);
         localStorage.setItem("user_name", u);
         localStorage.setItem("user_email", e || u);
-        localStorage.setItem("user_credits", "400");
-        localStorage.setItem("active_plan", "free");
         localStorage.setItem("google_connected", "true");
-        window.dispatchEvent(new Event("credits_updated"));
-        router.push("/dashboard");
+        if (token) localStorage.setItem("auth_token", token);
+
+        (async () => {
+          try {
+            const res = await fetch(`${getApiBaseUrl()}/api/auth/user?username=${encodeURIComponent(u)}`, {
+              headers: token ? { Authorization: `Bearer ${token}` } : {},
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (data.bundle) hydrateUserSession(data.bundle, token);
+            }
+            await syncLegacyLocalStorage(u);
+          } catch {
+            // fallback already stored above
+          } finally {
+            router.push(nextPath.startsWith("/") ? nextPath : "/dashboard");
+          }
+        })();
       }
     }
   }, [searchParams, router]);
 
-  const handleLogin = async (e: React.MouseEvent) => {
+  const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    
+
     if (!username.trim() || !password.trim()) {
       setError("Please enter both username/email and password.");
       return;
     }
 
+    setLoading(true);
+    setError("");
+
     try {
-      const baseUrl = "";
-      const res = await fetch(`${baseUrl}/api/auth/login`, {
+      const res = await fetch(`/api/auth/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          username_or_email: username,
+          username_or_email: username.trim(),
           password: password,
         }),
       });
@@ -60,30 +86,81 @@ function LoginContent() {
       const data = await res.json();
       if (!res.ok) {
         setError(data.detail || "Incorrect username/email or password.");
+        setLoading(false);
         return;
       }
 
-      // Login successful
-      localStorage.setItem("auth_username", data.username);
-      localStorage.setItem("auth_email", data.email);
-      localStorage.setItem("auth_password", password);
-      localStorage.setItem("user_name", data.username);
-      localStorage.setItem("user_email", data.email);
-      localStorage.setItem("user_credits", data.credits.toString());
-      localStorage.setItem("active_plan", data.active_plan);
-      
-      // Sync layout component
-      window.dispatchEvent(new Event("credits_updated"));
-      
+      if (data.bundle) {
+        hydrateUserSession(data.bundle, data.token);
+      } else {
+        localStorage.setItem("auth_token", data.token || "");
+        localStorage.setItem("auth_username", data.username);
+        localStorage.setItem("user_name", data.username);
+        localStorage.setItem("user_email", data.email);
+      }
+
+      await syncLegacyLocalStorage(data.username);
       router.push("/dashboard");
     } catch (err: any) {
       setError(`Cannot reach backend server. Error details: ${err.message || String(err)}`);
+    } finally {
+      setLoading(false);
     }
   };
 
   const handleGoogleLogin = () => {
-    const baseUrl = process.env.NODE_ENV === "development" ? "http://localhost:8000" : "";
-    window.location.href = `${baseUrl}/api/auth/google/login`;
+    window.location.href = `${getApiBaseUrl()}/api/auth/google/login?next=${encodeURIComponent("/dashboard")}`;
+  };
+
+  const handleRequestReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetLoading(true);
+    setResetMsg(null);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/auth/forgot-password`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username_or_email: resetIdentifier.trim() }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Could not send reset code.");
+      setResetMsg({ type: "success", text: data.message });
+      setResetStep("confirm");
+    } catch (err: any) {
+      setResetMsg({ type: "error", text: err.message });
+    } finally {
+      setResetLoading(false);
+    }
+  };
+
+  const handleConfirmReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setResetLoading(true);
+    setResetMsg(null);
+    try {
+      const res = await fetch(`${getApiBaseUrl()}/api/auth/reset-password`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          username_or_email: resetIdentifier.trim(),
+          code: resetCode.trim(),
+          new_password: resetNewPw,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Reset failed.");
+      setResetMsg({ type: "success", text: data.message });
+      setTimeout(() => {
+        setShowForgot(false);
+        setResetStep("request");
+        setResetCode("");
+        setResetNewPw("");
+      }, 1500);
+    } catch (err: any) {
+      setResetMsg({ type: "error", text: err.message });
+    } finally {
+      setResetLoading(false);
+    }
   };
 
   return (
@@ -93,11 +170,12 @@ function LoginContent() {
         <div className="text-center space-y-4">
           <div className="w-12 h-12 bg-primary rounded-2xl flex items-center justify-center mx-auto shadow-md"><Sparkles className="text-primary-foreground" /></div>
           <h1 className="text-4xl font-bold text-foreground">Welcome Back</h1>
+          <p className="text-xs text-muted-foreground">Sign in to verify your account and load your saved resumes &amp; applications.</p>
         </div>
-        <div className="glass-card p-8 rounded-[2.5rem] space-y-6 bg-white border border-border shadow-sm">
-          
-          <button 
-            onClick={handleGoogleLogin} 
+        <form onSubmit={handleLogin} className="glass-card p-8 rounded-[2.5rem] space-y-6 bg-white border border-border shadow-sm">
+          <button
+            type="button"
+            onClick={handleGoogleLogin}
             className="w-full py-3 bg-white border border-border text-foreground rounded-2xl font-bold text-sm flex items-center justify-center gap-3 shadow-sm hover:bg-muted/50 transition-all"
           >
             <svg viewBox="0 0 24 24" className="w-5 h-5">
@@ -109,7 +187,7 @@ function LoginContent() {
             </svg>
             Sign in with Google
           </button>
-          
+
           <div className="relative">
             <div className="absolute inset-0 flex items-center">
               <span className="w-full border-t border-border" />
@@ -122,25 +200,38 @@ function LoginContent() {
           <div className="space-y-4">
             <div className="space-y-2">
               <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">Username or Email</label>
-              <input 
-                type="text" 
+              <input
+                type="text"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                placeholder="Enter username or email" 
-                className="w-full bg-transparent border border-border rounded-2xl py-3 px-4 text-sm text-foreground focus:outline-none focus:border-primary transition-all" 
+                placeholder="Enter username or email"
+                className="w-full bg-transparent border border-border rounded-2xl py-3 px-4 text-sm text-foreground focus:outline-none focus:border-primary transition-all"
               />
             </div>
             <div className="space-y-2">
-              <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">Password</label>
+              <div className="flex items-center justify-between ml-1">
+                <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Password</label>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowForgot(true);
+                    setResetIdentifier(username);
+                    setResetMsg(null);
+                  }}
+                  className="text-[11px] font-bold text-primary hover:underline"
+                >
+                  Forgot password?
+                </button>
+              </div>
               <div className="relative">
-                <input 
-                  type={showPassword ? "text" : "password"} 
+                <input
+                  type={showPassword ? "text" : "password"}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="••••••••" 
-                  className="w-full bg-transparent border border-border rounded-2xl py-3 pl-4 pr-12 text-sm text-foreground focus:outline-none focus:border-primary transition-all" 
+                  placeholder="••••••••"
+                  className="w-full bg-transparent border border-border rounded-2xl py-3 pl-4 pr-12 text-sm text-foreground focus:outline-none focus:border-primary transition-all"
                 />
-                <button 
+                <button
                   type="button"
                   onClick={() => setShowPassword(!showPassword)}
                   className="absolute right-4 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-primary transition-colors focus:outline-none"
@@ -150,19 +241,100 @@ function LoginContent() {
               </div>
             </div>
           </div>
-          
+
           {error && (
             <div className="p-3 bg-red-50 text-red-500 rounded-xl text-xs flex items-center gap-2 border border-red-100">
-              <AlertCircle size={14} /> {error}
+              <AlertCircle size={14} className="shrink-0" /> <span>{error}</span>
             </div>
           )}
 
-          <button onClick={handleLogin} className="w-full py-4 bg-primary text-primary-foreground rounded-2xl font-bold text-sm flex items-center justify-center gap-2 shadow-md hover:opacity-90 transition-all">
-            Log In <ArrowRight size={16} />
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full py-4 bg-primary text-primary-foreground rounded-2xl font-bold text-sm flex items-center justify-center gap-2 shadow-md hover:opacity-90 transition-all disabled:opacity-50"
+          >
+            {loading ? <Loader2 size={16} className="animate-spin" /> : <>Log In <ArrowRight size={16} /></>}
           </button>
-        </div>
-        <p className="text-center text-sm text-muted-foreground">Don't have an account? <Link href="/signup" className="text-primary font-bold hover:underline">Sign Up</Link></p>
+        </form>
+        <p className="text-center text-sm text-muted-foreground">Don&apos;t have an account? <Link href="/signup" className="text-primary font-bold hover:underline">Sign Up</Link></p>
       </motion.div>
+
+      <AnimatePresence>
+        {showForgot && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm">
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={{ opacity: 0, scale: 0.96 }}
+              className="bg-white border border-border rounded-[2rem] max-w-md w-full p-6 md:p-8 space-y-5 shadow-2xl"
+            >
+              <div className="flex justify-between items-center">
+                <h3 className="text-lg font-bold text-foreground flex items-center gap-2">
+                  <KeyRound size={18} className="text-primary" /> Reset Password
+                </h3>
+                <button type="button" onClick={() => setShowForgot(false)} className="p-1.5 rounded-lg bg-muted">
+                  <X size={16} />
+                </button>
+              </div>
+
+              {resetStep === "request" ? (
+                <form onSubmit={handleRequestReset} className="space-y-4">
+                  <p className="text-xs text-muted-foreground">
+                    Enter your username or email. We&apos;ll send a 6-digit verification code to your registered email.
+                  </p>
+                  <input
+                    type="text"
+                    required
+                    value={resetIdentifier}
+                    onChange={(e) => setResetIdentifier(e.target.value)}
+                    placeholder="Username or email"
+                    className="w-full border border-border rounded-xl px-4 py-2.5 text-sm"
+                  />
+                  {resetMsg && (
+                    <div className={`p-3 rounded-xl text-xs flex items-center gap-2 ${resetMsg.type === "error" ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-700"}`}>
+                      {resetMsg.type === "error" ? <AlertCircle size={14} /> : <CheckCircle2 size={14} />}
+                      <span>{resetMsg.text}</span>
+                    </div>
+                  )}
+                  <button type="submit" disabled={resetLoading} className="w-full py-3 bg-primary text-primary-foreground rounded-xl font-bold text-sm">
+                    {resetLoading ? "Sending..." : "Send Verification Code"}
+                  </button>
+                </form>
+              ) : (
+                <form onSubmit={handleConfirmReset} className="space-y-4">
+                  <p className="text-xs text-muted-foreground">Enter the 6-digit code sent to your email and your new password.</p>
+                  <input
+                    type="text"
+                    required
+                    value={resetCode}
+                    onChange={(e) => setResetCode(e.target.value)}
+                    placeholder="6-digit verification code"
+                    className="w-full border border-border rounded-xl px-4 py-2.5 text-sm font-mono"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={resetNewPw}
+                    onChange={(e) => setResetNewPw(e.target.value)}
+                    placeholder="New password (min 6 chars)"
+                    className="w-full border border-border rounded-xl px-4 py-2.5 text-sm"
+                  />
+                  {resetMsg && (
+                    <div className={`p-3 rounded-xl text-xs flex items-center gap-2 ${resetMsg.type === "error" ? "bg-red-50 text-red-600" : "bg-emerald-50 text-emerald-700"}`}>
+                      {resetMsg.type === "error" ? <AlertCircle size={14} /> : <CheckCircle2 size={14} />}
+                      <span>{resetMsg.text}</span>
+                    </div>
+                  )}
+                  <button type="submit" disabled={resetLoading} className="w-full py-3 bg-primary text-primary-foreground rounded-xl font-bold text-sm">
+                    {resetLoading ? "Resetting..." : "Update Password"}
+                  </button>
+                </form>
+              )}
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
@@ -174,4 +346,3 @@ export default function LoginPage() {
     </Suspense>
   );
 }
-
