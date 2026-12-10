@@ -28,8 +28,14 @@ export default function ProfilePage() {
     setUsername(uname);
     setFullName(localStorage.getItem("user_full_name") || uname);
     setEmail(localStorage.getItem("user_email") || localStorage.getItem("auth_email") || "");
+    setPhone(localStorage.getItem("user_phone") || "");
+    setLocation(localStorage.getItem("user_location") || "");
+    setTargetRole(localStorage.getItem("user_target_role") || "");
+    setBio(localStorage.getItem("user_bio") || "");
+    setGoogleConnected(localStorage.getItem("google_connected") === "true");
+    setImapConnected(localStorage.getItem("imap_connected") === "true");
 
-    if (uname) {
+    if (uname || localStorage.getItem("auth_token")) {
       fetch(`${getApiBaseUrl()}/api/auth/user?username=${encodeURIComponent(uname)}`, {
         headers: getAuthHeaders(),
       })
@@ -46,6 +52,12 @@ export default function ProfilePage() {
           setGoogleConnected(Boolean(data.google_connected));
           setImapConnected(Boolean(data.imap_connected));
           setHasPassword(Boolean(data.has_password));
+          localStorage.setItem("user_full_name", data.full_name || data.username || uname);
+          localStorage.setItem("user_email", data.email || "");
+          localStorage.setItem("user_phone", data.phone || "");
+          localStorage.setItem("user_location", data.location || "");
+          localStorage.setItem("user_target_role", data.target_role || "");
+          localStorage.setItem("user_bio", data.bio || "");
         })
         .catch(() => {});
     }
@@ -57,12 +69,17 @@ export default function ProfilePage() {
     setSavedMsg("");
     setErrorMsg("");
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20000);
+
     try {
+      const activeUser = username || localStorage.getItem("user_name") || "";
       const res = await fetch(`${getApiBaseUrl()}/api/auth/profile`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...getAuthHeaders() },
+        signal: controller.signal,
         body: JSON.stringify({
-          username,
+          username: activeUser,
           full_name: fullName,
           email,
           phone,
@@ -71,19 +88,35 @@ export default function ProfilePage() {
           bio,
         }),
       });
-      const data = await res.json();
+      const rawText = await res.text();
+      let data: any = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(`Server returned invalid response (${res.status}).`);
+      }
       if (!res.ok) throw new Error(data.detail || "Failed to update profile");
 
-      localStorage.setItem("user_full_name", data.profile.full_name || username);
-      localStorage.setItem("user_email", data.profile.email || email);
-      localStorage.setItem("auth_email", data.profile.email || email);
+      const p = data.profile || {};
+      localStorage.setItem("user_full_name", p.full_name ?? fullName);
+      localStorage.setItem("user_email", p.email ?? email);
+      localStorage.setItem("auth_email", p.email ?? email);
+      localStorage.setItem("user_phone", p.phone ?? phone);
+      localStorage.setItem("user_location", p.location ?? location);
+      localStorage.setItem("user_target_role", p.target_role ?? targetRole);
+      localStorage.setItem("user_bio", p.bio ?? bio);
       window.dispatchEvent(new Event("user_session_updated"));
 
       setSavedMsg("Profile saved to database!");
       setTimeout(() => setSavedMsg(""), 3000);
     } catch (err: any) {
-      setErrorMsg(err.message || "Error saving profile.");
+      if (err?.name === "AbortError") {
+        setErrorMsg("Save timed out after 20s. Please try again.");
+      } else {
+        setErrorMsg(err.message || "Error saving profile.");
+      }
     } finally {
+      clearTimeout(timer);
       setSaving(false);
     }
   };

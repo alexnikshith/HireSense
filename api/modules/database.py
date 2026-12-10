@@ -13,6 +13,7 @@ import base64
 import hashlib
 import secrets
 import sqlite3
+import threading
 from datetime import datetime, timezone
 
 
@@ -83,6 +84,8 @@ class Database:
     def __init__(self):
         database_url = os.environ.get("DATABASE_URL")
         self.is_postgres = bool(database_url and database_url.startswith("postgres"))
+        self._lock = threading.RLock()
+        self._pg_conn = None
         if self.is_postgres:
             self.conn_str = database_url
             if "sslmode" not in self.conn_str:
@@ -95,10 +98,24 @@ class Database:
                 api_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
                 self.db_file = os.path.join(api_dir, "users.db")
 
+    def _get_pg_conn(self):
+        import psycopg2
+        if self._pg_conn is not None and self._pg_conn.closed == 0:
+            return self._pg_conn
+        self._pg_conn = psycopg2.connect(self.conn_str, connect_timeout=8)
+        return self._pg_conn
+
+    def _reset_pg_conn(self):
+        if self._pg_conn is not None:
+            try:
+                self._pg_conn.close()
+            except Exception:
+                pass
+            self._pg_conn = None
+
     def get_connection(self):
         if self.is_postgres:
-            import psycopg2
-            return psycopg2.connect(self.conn_str)
+            return self._get_pg_conn()
         conn = sqlite3.connect(self.db_file, timeout=15.0)
         try:
             conn.execute("PRAGMA journal_mode=WAL;")
@@ -110,31 +127,86 @@ class Database:
         return query.replace("?", "%s") if self.is_postgres else query
 
     def execute(self, query: str, params=()):
-        conn = self.get_connection()
-        try:
-            cursor = conn.cursor()
-            cursor.execute(self._prepare_query(query), params)
-            conn.commit()
-        finally:
-            conn.close()
+        q = self._prepare_query(query)
+        with self._lock:
+            if self.is_postgres:
+                for attempt in range(2):
+                    conn = self._get_pg_conn()
+                    try:
+                        with conn.cursor() as cursor:
+                            cursor.execute(q, params)
+                        conn.commit()
+                        return
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        self._reset_pg_conn()
+                        if attempt == 1:
+                            raise
+            else:
+                conn = self.get_connection()
+                try:
+                    cursor = conn.cursor()
+                    cursor.execute(q, params)
+                    conn.commit()
+                finally:
+                    conn.close()
 
     def fetchone(self, query: str, params=()):
-        conn = self.get_connection()
-        try:
-            cursor = conn.cursor()
-            cursor.execute(self._prepare_query(query), params)
-            return cursor.fetchone()
-        finally:
-            conn.close()
+        q = self._prepare_query(query)
+        with self._lock:
+            if self.is_postgres:
+                for attempt in range(2):
+                    conn = self._get_pg_conn()
+                    try:
+                        with conn.cursor() as cursor:
+                            cursor.execute(q, params)
+                            return cursor.fetchone()
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        self._reset_pg_conn()
+                        if attempt == 1:
+                            raise
+            else:
+                conn = self.get_connection()
+                try:
+                    cursor = conn.cursor()
+                    cursor.execute(q, params)
+                    return cursor.fetchone()
+                finally:
+                    conn.close()
 
     def fetchall(self, query: str, params=()):
-        conn = self.get_connection()
-        try:
-            cursor = conn.cursor()
-            cursor.execute(self._prepare_query(query), params)
-            return cursor.fetchall()
-        finally:
-            conn.close()
+        q = self._prepare_query(query)
+        with self._lock:
+            if self.is_postgres:
+                for attempt in range(2):
+                    conn = self._get_pg_conn()
+                    try:
+                        with conn.cursor() as cursor:
+                            cursor.execute(q, params)
+                            return cursor.fetchall()
+                    except Exception:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        self._reset_pg_conn()
+                        if attempt == 1:
+                            raise
+            else:
+                conn = self.get_connection()
+                try:
+                    cursor = conn.cursor()
+                    cursor.execute(q, params)
+                    return cursor.fetchall()
+                finally:
+                    conn.close()
 
     def _table_columns(self, table: str) -> set[str]:
         if self.is_postgres:
@@ -152,6 +224,24 @@ class Database:
             self.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
     def init_schema(self):
+        # Fast-path: if latest schema already exists on Postgres/SQLite, skip 24 redundant DDL checks
+        try:
+            if self.is_postgres:
+                ready = self.fetchone(
+                    "SELECT 1 FROM information_schema.columns WHERE table_name = 'users' AND column_name = 'bio'"
+                )
+                ready2 = self.fetchone(
+                    "SELECT 1 FROM information_schema.tables WHERE table_name = 'password_resets'"
+                ) if ready else None
+                if ready and ready2:
+                    return
+            else:
+                ready = self.fetchone("SELECT 1 FROM sqlite_master WHERE type='table' AND name='password_resets'")
+                if ready and "bio" in self._table_columns("users"):
+                    return
+        except Exception:
+            pass
+
         self.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 username TEXT PRIMARY KEY,
@@ -754,15 +844,37 @@ class Database:
                FROM user_applications WHERE username = ? ORDER BY updated_at DESC, applied_at DESC""",
             (username,),
         )
-        return [self._row_to_application(r, include_events=True) for r in rows]
+        if not rows:
+            return []
+        ev_rows = self.fetchall(
+            """SELECT application_id, id, stage, title, detail, source, email_subject, email_from, created_at
+               FROM application_events WHERE username = ? ORDER BY created_at DESC""",
+            (username,),
+        )
+        events_by_app: dict[str, list[dict]] = {}
+        for e in ev_rows:
+            events_by_app.setdefault(e[0], []).append({
+                "id": e[1],
+                "stage": e[2],
+                "title": e[3],
+                "detail": e[4],
+                "source": e[5],
+                "email_subject": e[6],
+                "email_from": e[7],
+                "created_at": e[8],
+            })
+        return [
+            self._row_to_application(r, include_events=False, preloaded_events=events_by_app.get(r[0], []))
+            for r in rows
+        ]
 
     def delete_application(self, username: str, application_id: str):
         self.execute("DELETE FROM application_events WHERE application_id = ? AND username = ?", (application_id, username))
         self.execute("DELETE FROM user_applications WHERE id = ? AND username = ?", (application_id, username))
 
-    def _row_to_application(self, r, include_events: bool = False) -> dict:
-        events = []
-        if include_events:
+    def _row_to_application(self, r, include_events: bool = False, preloaded_events: list[dict] | None = None) -> dict:
+        events = preloaded_events if preloaded_events is not None else []
+        if include_events and preloaded_events is None:
             ev_rows = self.fetchall(
                 """SELECT id, stage, title, detail, source, email_subject, email_from, created_at
                    FROM application_events WHERE application_id = ? ORDER BY created_at DESC""",

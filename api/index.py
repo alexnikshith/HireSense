@@ -337,8 +337,37 @@ async def auth_user(username: str = "", authorization: str | None = Header(defau
 
 
 @app.post("/api/auth/profile")
-async def update_profile(req: UpdateProfileRequest):
-    user = db.fetchone("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (req.username.strip(),))
+async def update_profile(req: UpdateProfileRequest, authorization: str | None = Header(default=None)):
+    resolved_user = req.username.strip()
+    token_payload = None
+    if authorization and authorization.startswith("Bearer "):
+        token_payload = db.get_session_payload(authorization[7:].strip())
+        if token_payload and not resolved_user:
+            resolved_user = token_payload.get("u", "")
+
+    if not resolved_user:
+        raise HTTPException(status_code=400, detail="Username is required.")
+
+    user = db.fetchone("SELECT username FROM users WHERE LOWER(username) = LOWER(?)", (resolved_user,))
+    if not user and token_payload:
+        now = utc_now_iso()
+        db.execute(
+            """INSERT INTO users (username, email, password, credits, active_plan, full_name, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(username) DO NOTHING""",
+            (
+                resolved_user,
+                (req.email or token_payload.get("e") or f"{resolved_user}@example.com").strip().lower(),
+                "",
+                400,
+                "free",
+                req.full_name.strip() or resolved_user,
+                now,
+                now,
+            ),
+        )
+        user = (resolved_user,)
+
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
     uname = user[0]

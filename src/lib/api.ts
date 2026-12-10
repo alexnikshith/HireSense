@@ -23,6 +23,10 @@ export function hydrateUserSession(bundle: any, token?: string) {
   localStorage.setItem("user_name", username);
   localStorage.setItem("user_email", profile.email || "");
   localStorage.setItem("user_full_name", profile.full_name || username);
+  localStorage.setItem("user_phone", profile.phone || "");
+  localStorage.setItem("user_location", profile.location || "");
+  localStorage.setItem("user_target_role", profile.target_role || "");
+  localStorage.setItem("user_bio", profile.bio || "");
   localStorage.setItem("google_connected", profile.google_connected ? "true" : "false");
   localStorage.setItem("imap_connected", profile.imap_connected ? "true" : "false");
   localStorage.removeItem("auth_password"); // Never keep plaintext passwords in localStorage

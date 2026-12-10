@@ -36,6 +36,15 @@ export default function AlterResumePage() {
     const lastJd = localStorage.getItem("last_job_description") || "";
     if (lastJd) setTargetJd(lastJd);
 
+    if (username) {
+      const savedLocalText = localStorage.getItem(`alter_draft_text_${username}`);
+      const savedLocalTitle = localStorage.getItem(`alter_draft_title_${username}`);
+      const savedLocalJd = localStorage.getItem(`alter_draft_jd_${username}`);
+      if (savedLocalText) setEditorText(savedLocalText);
+      if (savedLocalTitle) setDraftTitle(savedLocalTitle);
+      if (savedLocalJd) setTargetJd(savedLocalJd);
+    }
+
     const loadSavedData = async () => {
       if (!username) return;
       try {
@@ -45,17 +54,26 @@ export default function AlterResumePage() {
         ]);
         if (draftsRes.ok) {
           const d = await draftsRes.json();
-          setSavedDrafts(d.drafts || []);
+          const draftsList = d.drafts || [];
+          setSavedDrafts(draftsList);
+          if (!localStorage.getItem(`alter_draft_text_${username}`) && draftsList.length > 0) {
+            setEditorText(draftsList[0].full_text || "");
+            setDraftTitle(draftsList[0].title || "Tailored Resume Draft");
+            setCurrentDraftId(draftsList[0].id);
+            if (draftsList[0].target_jd) setTargetJd(draftsList[0].target_jd);
+          }
         }
         if (resumesRes.ok) {
           const r = await resumesRes.json();
           const list = r.resumes || [];
           setSavedResumes(list);
-          // Preload bullets from primary saved resume if present
-          const primary = list.find((item: any) => item.parsed?.bullets?.length > 0);
-          if (primary) {
-            setEditorText(primary.parsed.bullets.map((b: string) => `- ${b}`).join("\n"));
-            setDraftTitle(`${primary.filename.replace(/\.[^.]+$/, "")} - Tailored`);
+          // Preload bullets from primary saved resume only if user has no local or saved draft yet
+          if (!localStorage.getItem(`alter_draft_text_${username}`)) {
+            const primary = list.find((item: any) => item.parsed?.bullets?.length > 0);
+            if (primary) {
+              setEditorText(primary.parsed.bullets.map((b: string) => `- ${b}`).join("\n"));
+              setDraftTitle(`${primary.filename.replace(/\.[^.]+$/, "")} - Tailored`);
+            }
           }
         }
       } catch (e) {
@@ -65,6 +83,14 @@ export default function AlterResumePage() {
 
     loadSavedData();
   }, []);
+
+  useEffect(() => {
+    const username = localStorage.getItem("user_name") || "";
+    if (!username) return;
+    localStorage.setItem(`alter_draft_text_${username}`, editorText);
+    localStorage.setItem(`alter_draft_title_${username}`, draftTitle);
+    localStorage.setItem(`alter_draft_jd_${username}`, targetJd);
+  }, [editorText, draftTitle, targetJd]);
 
   const handleLoadFromSavedResume = (resume: any) => {
     const bullets = resume.parsed?.bullets || [];
