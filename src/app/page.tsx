@@ -77,6 +77,12 @@ export default function LandingPage() {
   const [activeFaq, setActiveFaq] = useState<number | null>(null);
   const [scanState, setScanState] = useState<"idle" | "scanning" | "done">("idle");
   const [simulatedScore, setSimulatedScore] = useState<number>(0);
+  const [loggedInUser, setLoggedInUser] = useState<string>("");
+
+  useEffect(() => {
+    const u = localStorage.getItem("user_name") || "";
+    if (u) setLoggedInUser(u);
+  }, []);
 
   const startSimulatedScan = () => {
     if (scanState === "scanning") return;
@@ -123,12 +129,20 @@ export default function LandingPage() {
         </div>
 
         <div className="flex items-center gap-3">
-          <Link href="/login" className="px-4 py-2 text-sm font-bold text-muted-foreground hover:text-foreground transition-all">
-            Log In
-          </Link>
-          <Link href="/signup" className="px-5 py-2.5 bg-black text-white text-sm font-bold rounded-2xl hover:opacity-90 active:scale-[0.98] transition-all shadow-sm">
-            Sign Up
-          </Link>
+          {loggedInUser ? (
+            <Link href="/dashboard" className="px-5 py-2.5 bg-black text-white text-sm font-bold rounded-2xl hover:opacity-90 active:scale-[0.98] transition-all shadow-sm flex items-center gap-2">
+              Dashboard ({loggedInUser}) <ArrowRight size={15} />
+            </Link>
+          ) : (
+            <>
+              <Link href="/login" className="px-4 py-2 text-sm font-bold text-muted-foreground hover:text-foreground transition-all">
+                Log In
+              </Link>
+              <Link href="/signup" className="px-5 py-2.5 bg-black text-white text-sm font-bold rounded-2xl hover:opacity-90 active:scale-[0.98] transition-all shadow-sm">
+                Sign Up
+              </Link>
+            </>
+          )}
         </div>
       </nav>
 

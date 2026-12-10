@@ -34,7 +34,7 @@ function SignupContent() {
         localStorage.setItem("user_email", e || u);
         localStorage.setItem("google_connected", "true");
         if (token) localStorage.setItem("auth_token", token);
-        router.push("/dashboard");
+        router.replace("/dashboard");
       }
     }
   }, [searchParams, router]);
@@ -83,8 +83,8 @@ function SignupContent() {
         localStorage.setItem("user_email", email.trim());
       }
 
-      await syncLegacyLocalStorage(username.trim());
-      router.push("/dashboard");
+      void syncLegacyLocalStorage(username.trim());
+      router.replace("/dashboard");
     } catch (err: any) {
       setError(`Cannot reach backend server. Error details: ${err.message || String(err)}`);
     } finally {

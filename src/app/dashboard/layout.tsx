@@ -39,9 +39,9 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
           `${getApiBaseUrl()}/api/auth/user?username=${encodeURIComponent(userName || "")}`,
           { headers: getAuthHeaders() }
         );
-        if (res.status === 401 || res.status === 404) {
+        if (res.status === 401 || (res.status === 404 && !token)) {
           await clearUserSession();
-          router.push("/login");
+          router.replace("/login");
           return;
         }
         if (res.ok) {
@@ -115,11 +115,10 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
               <Link
                 key={item.href}
                 href={item.href}
-                className={`flex items-center gap-2 py-3 text-sm font-medium transition-all border-b-2 whitespace-nowrap -mb-[1px] ${
-                  isActive
-                    ? "border-primary text-primary"
-                    : "border-transparent text-muted-foreground hover:text-foreground"
-                }`}
+                className={`flex items-center gap-2 py-3 text-sm font-medium transition-all border-b-2 whitespace-nowrap -mb-[1px] ${isActive
+                  ? "border-primary text-primary"
+                  : "border-transparent text-muted-foreground hover:text-foreground"
+                  }`}
               >
                 <item.icon size={16} className={isActive ? "text-primary" : "text-muted-foreground"} />
                 {item.label}

@@ -9,10 +9,44 @@ import json
 import time
 import uuid
 import hmac
+import base64
 import hashlib
 import secrets
 import sqlite3
 from datetime import datetime, timezone
+
+
+def _session_secret() -> bytes:
+    secret = (
+        os.environ.get("SESSION_SECRET")
+        or os.environ.get("GOOGLE_CLIENT_SECRET")
+        or os.environ.get("DATABASE_URL")
+        or "talentscope-default-signing-key-2026"
+    )
+    return secret.encode("utf-8")
+
+
+def _sign_token_payload(payload: dict) -> str:
+    raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("utf-8").rstrip("=")
+    sig = hmac.new(_session_secret(), raw.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"ts1.{raw}.{sig}"
+
+
+def _verify_signed_token(token: str) -> dict | None:
+    if not token or not token.startswith("ts1."):
+        return None
+    try:
+        _, raw, sig = token.split(".", 2)
+        expected = hmac.new(_session_secret(), raw.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected):
+            return None
+        padded = raw + "=" * (-len(raw) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
+        if int(time.time()) > int(payload.get("exp", 0)):
+            return None
+        return payload
+    except Exception:
+        return None
 
 
 def utc_now_iso() -> str:
@@ -280,18 +314,30 @@ class Database:
     #  Session helpers                                                     #
     # ------------------------------------------------------------------ #
 
-    def create_session(self, username: str, ttl_seconds: int = 86400 * 30) -> str:
-        token = secrets.token_urlsafe(32)
+    def create_session(self, username: str, ttl_seconds: int = 86400 * 30, email: str = "", full_name: str = "") -> str:
         expires_at = int(time.time()) + ttl_seconds
-        self.execute(
-            "INSERT INTO user_sessions (token, username, expires_at, created_at) VALUES (?, ?, ?, ?)",
-            (token, username, expires_at, utc_now_iso()),
-        )
+        token = _sign_token_payload({
+            "u": username,
+            "e": email,
+            "n": full_name or username,
+            "exp": expires_at,
+            "jti": secrets.token_hex(8),
+        })
+        try:
+            self.execute(
+                "INSERT INTO user_sessions (token, username, expires_at, created_at) VALUES (?, ?, ?, ?)",
+                (token, username, expires_at, utc_now_iso()),
+            )
+        except Exception:
+            pass
         return token
 
-    def get_session_username(self, token: str) -> str | None:
+    def get_session_payload(self, token: str) -> dict | None:
         if not token:
             return None
+        signed = _verify_signed_token(token)
+        if signed and signed.get("u"):
+            return signed
         row = self.fetchone(
             "SELECT username, expires_at FROM user_sessions WHERE token = ?",
             (token,),
@@ -302,7 +348,11 @@ class Database:
         if int(time.time()) > int(expires_at):
             self.execute("DELETE FROM user_sessions WHERE token = ?", (token,))
             return None
-        return username
+        return {"u": username, "e": "", "n": username, "exp": int(expires_at)}
+
+    def get_session_username(self, token: str) -> str | None:
+        payload = self.get_session_payload(token)
+        return payload.get("u") if payload else None
 
     def delete_session(self, token: str):
         if token:

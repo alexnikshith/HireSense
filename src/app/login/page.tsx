@@ -12,6 +12,7 @@ function LoginContent() {
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [processingGoogle, setProcessingGoogle] = useState(false);
   const [error, setError] = useState("");
   const [showForgot, setShowForgot] = useState(false);
   const [resetStep, setResetStep] = useState<"request" | "confirm">("request");
@@ -33,31 +34,23 @@ function LoginContent() {
     if (isGoogleAuth === "true") {
       const u = searchParams.get("username");
       const e = searchParams.get("email");
+      const fn = searchParams.get("full_name");
       const token = searchParams.get("token") || "";
       const nextPath = searchParams.get("next") || "/dashboard";
       if (u) {
+        setProcessingGoogle(true);
         localStorage.setItem("auth_username", u);
         localStorage.setItem("user_name", u);
         localStorage.setItem("user_email", e || u);
+        localStorage.setItem("auth_email", e || u);
+        localStorage.setItem("user_full_name", fn || u);
         localStorage.setItem("google_connected", "true");
         if (token) localStorage.setItem("auth_token", token);
+        localStorage.removeItem("auth_password");
+        window.dispatchEvent(new Event("user_session_updated"));
 
-        (async () => {
-          try {
-            const res = await fetch(`${getApiBaseUrl()}/api/auth/user?username=${encodeURIComponent(u)}`, {
-              headers: token ? { Authorization: `Bearer ${token}` } : {},
-            });
-            if (res.ok) {
-              const data = await res.json();
-              if (data.bundle) hydrateUserSession(data.bundle, token);
-            }
-            await syncLegacyLocalStorage(u);
-          } catch {
-            // fallback already stored above
-          } finally {
-            router.push(nextPath.startsWith("/") ? nextPath : "/dashboard");
-          }
-        })();
+        void syncLegacyLocalStorage(u);
+        router.replace(nextPath.startsWith("/") ? nextPath : "/dashboard");
       }
     }
   }, [searchParams, router]);
@@ -99,8 +92,8 @@ function LoginContent() {
         localStorage.setItem("user_email", data.email);
       }
 
-      await syncLegacyLocalStorage(data.username);
-      router.push("/dashboard");
+      void syncLegacyLocalStorage(data.username);
+      router.replace("/dashboard");
     } catch (err: any) {
       setError(`Cannot reach backend server. Error details: ${err.message || String(err)}`);
     } finally {
@@ -111,6 +104,15 @@ function LoginContent() {
   const handleGoogleLogin = () => {
     window.location.href = `${getApiBaseUrl()}/api/auth/google/login?next=${encodeURIComponent("/dashboard")}`;
   };
+
+  if (processingGoogle) {
+    return (
+      <div className="min-h-screen bg-background text-foreground flex flex-col items-center justify-center p-6 gap-4">
+        <Loader2 size={36} className="animate-spin text-primary" />
+        <p className="text-sm font-bold text-foreground">Completing Google Sign-In...</p>
+      </div>
+    );
+  }
 
   const handleRequestReset = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -234,7 +234,7 @@ async def auth_signup(req: SignupRequest):
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         (username, email, hash_password(req.password), 400, "free", req.full_name.strip() or username, now, now),
     )
-    token = db.create_session(username)
+    token = db.create_session(username, email=email, full_name=req.full_name.strip() or username)
     bundle = db.get_user_bundle(username)
     return {
         "status": "success",
@@ -276,7 +276,7 @@ async def auth_login(req: LoginRequest):
             (hash_password(req.password), utc_now_iso(), db_username),
         )
 
-    token = db.create_session(db_username)
+    token = db.create_session(db_username, email=db_email or "", full_name=db_username)
     bundle = db.get_user_bundle(db_username)
     return {
         "status": "success",
@@ -298,8 +298,11 @@ async def auth_logout(authorization: str | None = Header(default=None)):
 @app.get("/api/auth/user")
 async def auth_user(username: str = "", authorization: str | None = Header(default=None)):
     resolved_user = ""
+    token_payload = None
     if authorization and authorization.startswith("Bearer "):
-        resolved_user = db.get_session_username(authorization[7:].strip()) or ""
+        token_payload = db.get_session_payload(authorization[7:].strip())
+        if token_payload:
+            resolved_user = token_payload.get("u", "")
     if not resolved_user and username:
         resolved_user = username.strip()
 
@@ -307,6 +310,22 @@ async def auth_user(username: str = "", authorization: str | None = Header(defau
         raise HTTPException(status_code=401, detail="Not authenticated.")
 
     bundle = db.get_user_bundle(resolved_user)
+    if not bundle and token_payload:
+        # Re-hydrate user row on ephemeral serverless /tmp SQLite if token signature is valid
+        now = utc_now_iso()
+        t_email = (token_payload.get("e") or f"{resolved_user}@example.com").lower()
+        t_name = token_payload.get("n") or resolved_user
+        try:
+            db.execute(
+                """INSERT INTO users (username, email, password, credits, active_plan, full_name, created_at, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(username) DO NOTHING""",
+                (resolved_user, t_email, "", 400, "free", t_name, now, now),
+            )
+            bundle = db.get_user_bundle(resolved_user)
+        except Exception:
+            pass
+
     if not bundle:
         raise HTTPException(status_code=404, detail="User not found.")
 
@@ -800,7 +819,8 @@ async def google_callback(request: Request, code: str = None, error: str = None,
     try:
         if os.environ.get("VERCEL"):
             frontend_host = request.headers.get("x-forwarded-host", request.headers.get("host", ""))
-            frontend_url = "https://" + frontend_host.replace("api.", "")
+            clean_host = frontend_host[4:] if frontend_host.startswith("api.") else frontend_host
+            frontend_url = "https://" + clean_host
         else:
             frontend_url = "http://localhost:3000"
 
@@ -873,12 +893,12 @@ async def google_callback(request: Request, code: str = None, error: str = None,
                 (username, access_token, refresh_token, expires_at),
             )
 
-            session_token = db.create_session(username)
+            session_token = db.create_session(username, email=email, full_name=full_name or username)
             next_path = state if state and state.startswith("/") else "/dashboard"
             return RedirectResponse(
                 f"{frontend_url}/login?googleAuth=true&username={urllib.parse.quote(username)}"
-                f"&email={urllib.parse.quote(email)}&token={urllib.parse.quote(session_token)}"
-                f"&next={urllib.parse.quote(next_path)}"
+                f"&email={urllib.parse.quote(email)}&full_name={urllib.parse.quote(full_name or username)}"
+                f"&token={urllib.parse.quote(session_token)}&next={urllib.parse.quote(next_path)}"
             )
     except Exception as e:
         import traceback
