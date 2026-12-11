@@ -442,12 +442,12 @@ export default function AlterResumePage() {
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         {/* Left: Editor + Target JD */}
         <div className="lg:col-span-6 flex flex-col space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+          <div className="flex flex-wrap items-center justify-between gap-3 px-1">
             <input
               type="text"
               value={draftTitle}
               onChange={(e) => setDraftTitle(e.target.value)}
-              className="text-xs font-bold uppercase tracking-widest text-foreground bg-transparent border-b border-border focus:border-primary focus:outline-none py-1"
+              className="flex-1 min-w-[220px] text-xs font-bold uppercase tracking-wider text-foreground bg-transparent border-b border-border focus:border-primary focus:outline-none py-1"
             />
             <div className="flex items-center gap-1.5">
               <button
