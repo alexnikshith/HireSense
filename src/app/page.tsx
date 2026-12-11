@@ -1,8 +1,8 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { 
-  ArrowRight, Sparkles, Zap, Brain, Target, BarChart3, 
+import {
+  ArrowRight, Sparkles, Zap, Brain, Target, BarChart3,
   ShieldCheck, FileText, CheckCircle2, ChevronDown, Play,
   FolderHeart, Cpu, Layers, HelpCircle, UserCheck
 } from "lucide-react";
@@ -77,18 +77,12 @@ export default function LandingPage() {
   const [activeFaq, setActiveFaq] = useState<number | null>(null);
   const [scanState, setScanState] = useState<"idle" | "scanning" | "done">("idle");
   const [simulatedScore, setSimulatedScore] = useState<number>(0);
-  const [loggedInUser, setLoggedInUser] = useState<string>("");
-
-  useEffect(() => {
-    const u = localStorage.getItem("user_name") || "";
-    if (u) setLoggedInUser(u);
-  }, []);
 
   const startSimulatedScan = () => {
     if (scanState === "scanning") return;
     setScanState("scanning");
     setSimulatedScore(0);
-    
+
     setTimeout(() => {
       setScanState("done");
       // Animate score count up
@@ -120,7 +114,7 @@ export default function LandingPage() {
             Talent Scope <span className="text-[10px] bg-primary/10 text-primary px-2 py-0.5 rounded-full font-semibold">AI v2</span>
           </span>
         </div>
-        
+
         <div className="hidden md:flex gap-8 text-sm font-medium text-muted-foreground">
           <a href="#features" className="hover:text-foreground transition-colors">Features</a>
           <a href="#demo" className="hover:text-foreground transition-colors">Interactive Demo</a>
@@ -129,27 +123,19 @@ export default function LandingPage() {
         </div>
 
         <div className="flex items-center gap-3">
-          {loggedInUser ? (
-            <Link href="/dashboard" className="px-5 py-2.5 bg-black text-white text-sm font-bold rounded-2xl hover:opacity-90 active:scale-[0.98] transition-all shadow-sm flex items-center gap-2">
-              Dashboard ({loggedInUser}) <ArrowRight size={15} />
-            </Link>
-          ) : (
-            <>
-              <Link href="/login" className="px-4 py-2 text-sm font-bold text-muted-foreground hover:text-foreground transition-all">
-                Log In
-              </Link>
-              <Link href="/signup" className="px-5 py-2.5 bg-black text-white text-sm font-bold rounded-2xl hover:opacity-90 active:scale-[0.98] transition-all shadow-sm">
-                Sign Up
-              </Link>
-            </>
-          )}
+          <Link href="/login" className="px-4 py-2 text-sm font-bold text-muted-foreground hover:text-foreground transition-all">
+            Log In
+          </Link>
+          <Link href="/signup" className="px-5 py-2.5 bg-black text-white text-sm font-bold rounded-2xl hover:opacity-90 active:scale-[0.98] transition-all shadow-sm">
+            Sign Up
+          </Link>
         </div>
       </nav>
 
       {/* Hero Section */}
       <section className="relative z-10 pt-44 pb-20 container max-w-5xl px-6 mx-auto flex flex-col items-center text-center">
-        <motion.div 
-          initial={{ opacity: 0, y: -10 }} 
+        <motion.div
+          initial={{ opacity: 0, y: -10 }}
           animate={{ opacity: 1, y: 0 }}
           className="inline-flex items-center gap-2 px-3 py-1.5 bg-white border border-border shadow-[0_2px_10px_rgba(0,0,0,0.01)] rounded-full text-xs font-bold text-muted-foreground mb-6"
         >
@@ -157,8 +143,8 @@ export default function LandingPage() {
           <span>Next-Generation Resume Intelligence SaaS</span>
         </motion.div>
 
-        <motion.h1 
-          initial={{ opacity: 0, y: 20 }} 
+        <motion.h1
+          initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.1 }}
           className="text-4xl sm:text-6xl font-extrabold tracking-tight text-foreground leading-[1.1] mb-6"
@@ -169,18 +155,18 @@ export default function LandingPage() {
           </span>
         </motion.h1>
 
-        <motion.p 
-          initial={{ opacity: 0, y: 20 }} 
+        <motion.p
+          initial={{ opacity: 0, y: 20 }}
           animate={{ opacity: 1, y: 0 }}
           transition={{ delay: 0.2 }}
           className="text-muted-foreground text-base sm:text-lg max-w-2xl leading-relaxed mb-10"
         >
-          The ultimate portfolio tool for modern software developers. Upload your resume, 
+          The ultimate portfolio tool for modern software developers. Upload your resume,
           compare keyword mappings in real time, fix passive experience bullets, and browse active jobs.
         </motion.p>
 
-        <motion.div 
-          initial={{ opacity: 0, scale: 0.95 }} 
+        <motion.div
+          initial={{ opacity: 0, scale: 0.95 }}
           animate={{ opacity: 1, scale: 1 }}
           transition={{ delay: 0.3 }}
           className="flex flex-col sm:flex-row gap-4"
@@ -240,7 +226,7 @@ export default function LandingPage() {
               <hr className="border-border" />
               <div className="space-y-4 text-xs leading-relaxed text-muted-foreground">
                 <div className="font-bold text-foreground">WORK EXPERIENCE</div>
-                
+
                 {/* Simulated highlight boxes */}
                 <div className="space-y-3 p-4 bg-white border border-border rounded-2xl relative">
                   <div className="flex items-center gap-2">
@@ -272,7 +258,7 @@ export default function LandingPage() {
               </div>
 
               {scanState === "scanning" && (
-                <motion.div 
+                <motion.div
                   initial={{ top: 0 }}
                   animate={{ top: "100%" }}
                   transition={{ duration: 2, repeat: Infinity, ease: "linear" }}
@@ -292,7 +278,7 @@ export default function LandingPage() {
                     <p className="font-bold text-foreground text-sm">Scanner Engine Ready</p>
                     <p className="text-xs text-muted-foreground max-w-xs">Run the mock algorithm parser to evaluate readability, key density, and formatting criteria.</p>
                   </div>
-                  <button 
+                  <button
                     onClick={startSimulatedScan}
                     className="px-6 py-3 bg-black text-white text-xs font-bold rounded-xl shadow hover:opacity-90 active:scale-[0.98] transition-all"
                   >
@@ -309,7 +295,7 @@ export default function LandingPage() {
               )}
 
               {scanState === "done" && (
-                <motion.div 
+                <motion.div
                   initial={{ scale: 0.9, opacity: 0 }}
                   animate={{ scale: 1, opacity: 1 }}
                   className="space-y-6 w-full"
@@ -317,7 +303,7 @@ export default function LandingPage() {
                   <div className="relative w-32 h-32 flex items-center justify-center mx-auto">
                     <svg className="w-full h-full transform -rotate-90" viewBox="0 0 100 100">
                       <circle cx="50" cy="50" r="40" stroke="hsl(210 40% 96%)" strokeWidth="6" fill="transparent" />
-                      <motion.circle 
+                      <motion.circle
                         cx="50" cy="50" r="40" stroke="black" strokeWidth="6" fill="transparent"
                         strokeDasharray={251.2}
                         strokeDashoffset={251.2 - (251.2 * simulatedScore) / 100}
@@ -352,7 +338,7 @@ export default function LandingPage() {
                     </div>
                   </div>
 
-                  <button 
+                  <button
                     onClick={startSimulatedScan}
                     className="w-full py-3 bg-slate-100 hover:bg-slate-200 text-foreground font-bold text-xs rounded-xl active:scale-[0.98] transition-all"
                   >
@@ -377,8 +363,8 @@ export default function LandingPage() {
 
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             {features.map((f, i) => (
-              <div 
-                key={i} 
+              <div
+                key={i}
                 className="bg-white border border-border p-8 rounded-[2rem] hover:border-black/30 hover:shadow-[0_4px_20px_rgba(0,0,0,0.01)] transition-all flex flex-col justify-between"
               >
                 <div className="space-y-4">
@@ -432,22 +418,22 @@ export default function LandingPage() {
           <div className="space-y-4">
             {faqs.map((f, i) => (
               <div key={i} className="bg-white border border-border rounded-2xl overflow-hidden shadow-[0_2px_10px_rgba(0,0,0,0.005)]">
-                <button 
+                <button
                   onClick={() => setActiveFaq(activeFaq === i ? null : i)}
                   className="w-full p-6 text-left font-bold text-foreground text-sm sm:text-base flex items-center justify-between focus:outline-none"
                 >
                   <span className="flex items-center gap-2.5">
                     <HelpCircle size={18} className="text-muted-foreground" /> {f.q}
                   </span>
-                  <ChevronDown 
-                    size={16} 
-                    className={`text-muted-foreground transition-transform duration-300 \${activeFaq === i ? "rotate-180" : ""}`} 
+                  <ChevronDown
+                    size={16}
+                    className={`text-muted-foreground transition-transform duration-300 \${activeFaq === i ? "rotate-180" : ""}`}
                   />
                 </button>
-                
+
                 <AnimatePresence initial={false}>
                   {activeFaq === i && (
-                    <motion.div 
+                    <motion.div
                       initial={{ height: 0, opacity: 0 }}
                       animate={{ height: "auto", opacity: 1 }}
                       exit={{ height: 0, opacity: 0 }}
@@ -470,7 +456,7 @@ export default function LandingPage() {
         <div className="p-8 sm:p-14 bg-white border border-border rounded-[3rem] shadow-[0_10px_40px_rgba(0,0,0,0.015)] relative overflow-hidden space-y-8">
           <div className="absolute top-0 left-0 w-24 h-24 bg-primary/5 rounded-full blur-2xl" />
           <div className="absolute bottom-0 right-0 w-24 h-24 bg-primary/5 rounded-full blur-2xl" />
-          
+
           <div className="space-y-4 max-w-xl mx-auto">
             <h2 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-foreground">Ready to beat the parser?</h2>
             <p className="text-xs sm:text-sm text-muted-foreground leading-relaxed">
